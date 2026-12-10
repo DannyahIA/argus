@@ -1,0 +1,112 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/DannyahIA/argus/internal/review"
+)
+
+// DefaultOllamaModel is the code model used when --model is not given.
+// It is a good balance of quality and size for a local laptop run.
+const DefaultOllamaModel = "qwen2.5-coder:7b"
+
+// OllamaHost returns the Ollama base URL, honoring OLLAMA_HOST.
+func OllamaHost() string {
+	if h := strings.TrimSpace(os.Getenv("OLLAMA_HOST")); h != "" {
+		return strings.TrimSuffix(h, "/")
+	}
+	return "http://localhost:11434"
+}
+
+// Ollama is a Provider backed by a local Ollama server.
+type Ollama struct {
+	Host   string
+	Model  string
+	Client *http.Client
+}
+
+// NewOllama builds an Ollama provider with a sane HTTP timeout.
+func NewOllama(model string) *Ollama {
+	return &Ollama{
+		Host:  OllamaHost(),
+		Model: model,
+		Client: &http.Client{
+			Timeout: 180 * time.Second,
+		},
+	}
+}
+
+// Name implements Provider.
+func (o *Ollama) Name() string {
+	return fmt.Sprintf("ollama (%s)", o.Model)
+}
+
+type ollamaRequest struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
+	Stream bool   `json:"stream"`
+}
+
+type ollamaResponse struct {
+	Response string `json:"response"`
+	Error    string `json:"error"`
+}
+
+// Review implements Provider.
+func (o *Ollama) Review(ctx context.Context, req ReviewRequest) ([]review.Finding, error) {
+	body, err := json.Marshal(ollamaRequest{
+		Model:  o.Model,
+		Prompt: BuildPrompt(req),
+		Stream: false,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, o.Host+"/api/generate", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := o.Client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("Ollama is not reachable at %s — start it with `ollama serve` and pull a model with `ollama pull %s` (underlying error: %w)", o.Host, o.Model, err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		if strings.Contains(string(raw), "model") && strings.Contains(string(raw), "not found") {
+			return nil, fmt.Errorf("Ollama does not have model %q — pull it with `ollama pull %s`", o.Model, o.Model)
+		}
+		return nil, fmt.Errorf("Ollama returned HTTP %d: %s", resp.StatusCode, truncate(string(raw), 300))
+	}
+
+	var parsed ollamaResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("could not parse Ollama response: %w", err)
+	}
+	if parsed.Error != "" {
+		return nil, fmt.Errorf("Ollama error: %s", parsed.Error)
+	}
+	return ParseFindings(parsed.Response)
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
+}
