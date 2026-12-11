@@ -208,6 +208,15 @@ precisely so the tool has something real to find.
 
 ## What's next (deliberately out of scope for now)
 
+- **v3 — secret scan before the LLM ever sees the code.** A
+  deterministic, no-LLM pass over the selected files hunting for
+  hardcoded sensitive values: API keys, tokens, passwords, private
+  keys, connection strings with credentials, high-entropy strings
+  assigned to suspiciously named variables. Findings are reported as
+  critical, and the values are masked in the context sent to the LLM
+  provider — a review tool should never ship your secrets to a model
+  API in order to tell you that you hardcoded them. Pattern- and
+  entropy-based, standard library only, like everything else here.
 - More languages in the dependency graph (tree-sitter: TypeScript,
   Python, PHP, Rust), one language at a time
 - Reviewing a pull request / git diff instead of a whole repository
