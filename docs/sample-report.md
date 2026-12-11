@@ -1,8 +1,9 @@
 # Argus Code Review — .
 
-- **Generated:** 2026-12-10 19:06 UTC
+- **Generated:** 2026-12-11 09:40 UTC
 - **Provider:** static-only
-- **Files scanned:** 15 (0 skipped)
+- **Files scanned:** 21 (0 skipped)
+- **Graph:** 6 local packages (+25 external), 21 files, 228 symbols, 993 edges
 - **Findings:** 0 critical, 1 warning, 3 info
 
 ## Warning
