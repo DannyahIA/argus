@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DannyahIA/argus/internal/graph"
 	"github.com/DannyahIA/argus/internal/llm"
 	"github.com/DannyahIA/argus/internal/review"
 	"github.com/DannyahIA/argus/internal/scan"
@@ -45,6 +46,8 @@ func main() {
 	switch os.Args[1] {
 	case "review":
 		runReview(os.Args[2:])
+	case "graph":
+		runGraph(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -80,17 +83,42 @@ Exit code is 0 when no critical findings exist, 1 otherwise.
 }
 
 func runReview(args []string) {
+	target, outPath, opts := parseReviewArgs(args)
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		fatal(err)
+	}
+
+	report := runPhases(abs, target, opts)
+	rendered := review.RenderMarkdown(report)
+	fmt.Println(rendered)
+
+	if outPath != "" {
+		if err := writeReport(outPath, rendered); err != nil {
+			fatal(err)
+		}
+		fmt.Fprintf(os.Stderr, "report written to %s\n", outPath)
+	}
+	if report.HasCritical() {
+		os.Exit(1)
+	}
+}
+
+// parseReviewArgs parses `argus review` flags, which may appear
+// before or after the repository path (see splitArgs).
+func parseReviewArgs(args []string) (target, outPath string, opts reviewOptions) {
 	fs := flag.NewFlagSet("review", flag.ExitOnError)
 	providerName := fs.String("provider", "ollama", "LLM provider: ollama or gemini")
 	model := fs.String("model", "", "model name (defaults per provider)")
-	outPath := fs.String("out", "", "also write the Markdown report to this file")
+	out := fs.String("out", "", "also write the Markdown report to this file")
 	noLLM := fs.Bool("no-llm", false, "skip the LLM step, static checks only")
+	contextTokens := fs.Int("context-tokens", graph.DefaultBudget().MaxTokens, "LLM context budget in estimated tokens")
+	contextFiles := fs.Int("context-files", graph.DefaultBudget().MaxFiles, "max files sent to the LLM")
+	noGraph := fs.Bool("no-graph", false, "do not build the dependency graph")
 
-	// Go's flag package stops parsing at the first positional argument,
-	// so `review . --no-llm` would silently drop the flags. Split the
-	// arguments ourselves so flags work in any position.
 	flagArgs, positionals := splitArgs(args, map[string]bool{
 		"provider": true, "model": true, "out": true,
+		"context-tokens": true, "context-files": true,
 	})
 	if err := fs.Parse(flagArgs); err != nil {
 		os.Exit(2)
@@ -100,33 +128,31 @@ func runReview(args []string) {
 		fs.Usage()
 		os.Exit(2)
 	}
-
-	target := positionals[0]
-	abs, err := filepath.Abs(target)
-	if err != nil {
-		fatal(err)
-	}
-
-	report := runPhases(abs, target, *providerName, *model, *noLLM)
-
-	rendered := review.RenderMarkdown(report)
-	fmt.Println(rendered)
-
-	if *outPath != "" {
-		if err := writeReport(*outPath, rendered); err != nil {
-			fatal(err)
-		}
-		fmt.Fprintf(os.Stderr, "report written to %s\n", *outPath)
-	}
-
-	if report.HasCritical() {
-		os.Exit(1)
+	return positionals[0], *out, reviewOptions{
+		providerName: *providerName,
+		model:        *model,
+		noLLM:        *noLLM,
+		noGraph:      *noGraph,
+		budget: graph.Budget{
+			MaxTokens:       *contextTokens,
+			MaxFiles:        *contextFiles,
+			MaxCharsPerFile: maxExcerptChars,
+		},
 	}
 }
 
+type reviewOptions struct {
+	providerName string
+	model        string
+	noLLM        bool
+	noGraph      bool
+	budget       graph.Budget
+}
+
 // runPhases executes the review pipeline: static checks, Go toolchain
-// checks, then the optional LLM pass. It returns the finished report.
-func runPhases(abs, target, providerName, model string, noLLM bool) *review.Report {
+// checks, dependency graph, then the optional LLM pass. It returns
+// the finished report.
+func runPhases(abs, target string, opts reviewOptions) *review.Report {
 	// 1. Collect files.
 	files, skipped, err := scan.Collect(abs)
 	if err != nil {
@@ -150,11 +176,22 @@ func runPhases(abs, target, providerName, model string, noLLM bool) *review.Repo
 		FilesSkipped: skipped,
 	}
 
-	// 4. LLM pass, unless disabled.
-	if noLLM {
+	// 4. Dependency graph (Go only): ranks the LLM context and adds
+	// a one-line summary to the report. Failure degrades to v1
+	// behaviour, never blocks the review.
+	var g *graph.Graph
+	if !opts.noGraph {
+		if built, err := graph.Build(abs); err == nil && len(built.Nodes) > 0 {
+			g = built
+			report.Graph = g.Summary()
+		}
+	}
+
+	// 5. LLM pass, unless disabled.
+	if opts.noLLM {
 		report.Provider = "static-only"
 	} else {
-		findings = runLLMPhase(ctx, abs, files, findings, providerName, model, report)
+		findings = runLLMPhase(ctx, abs, files, findings, opts, g, report)
 	}
 
 	review.SortFindings(findings)
@@ -166,18 +203,20 @@ func runPhases(abs, target, providerName, model string, noLLM bool) *review.Repo
 // gracefully to a static-only report, recording the reason in the
 // report and on stderr — the review still completes instead of dying
 // because a local model is not running.
-func runLLMPhase(ctx context.Context, abs string, files []scan.File, findings []review.Finding, providerName, model string, report *review.Report) []review.Finding {
-	provider, err := buildProvider(providerName, model)
+func runLLMPhase(ctx context.Context, abs string, files []scan.File, findings []review.Finding, opts reviewOptions, g *graph.Graph, report *review.Report) []review.Finding {
+	provider, err := buildProvider(opts.providerName, opts.model)
 	if err != nil {
 		return staticOnly(report, findings, err)
 	}
 	report.Provider = provider.Name()
 	llmCtx, cancel := context.WithTimeout(ctx, llmTimeout)
 	defer cancel()
+	excerpts, graphContext := buildExcerpts(abs, files, findings, g, opts.budget)
 	llmFindings, err := provider.Review(llmCtx, llm.ReviewRequest{
 		Target:         abs,
 		StaticFindings: findings,
-		Excerpts:       buildExcerpts(abs, files, findings),
+		Excerpts:       excerpts,
+		Context:        graphContext,
 	})
 	if err != nil {
 		return staticOnly(report, findings, err)
@@ -225,11 +264,69 @@ func buildProvider(name, model string) (llm.Provider, error) {
 	}
 }
 
-// buildExcerpts picks the files most worth showing to the model:
-// files with static findings first (most findings first), then the
-// largest remaining files, all truncated. Total size is bounded so the
-// prompt stays small and cheap.
-func buildExcerpts(root string, files []scan.File, findings []review.Finding) []llm.Excerpt {
+// buildExcerpts picks the files most worth showing to the model.
+// With a dependency graph, files with static findings seed a ranked
+// selection of their neighbours within the token budget, and a
+// compact graph summary accompanies the excerpts. Without a graph
+// (non-Go repo, --no-graph, build failure) it falls back to the v1
+// heuristic: files with findings first, then the largest files.
+func buildExcerpts(root string, files []scan.File, findings []review.Finding, g *graph.Graph, budget graph.Budget) ([]llm.Excerpt, string) {
+	if g != nil {
+		if excerpts, summary, ok := graphExcerpts(root, files, findings, g, budget); ok {
+			return excerpts, summary
+		}
+	}
+	return heuristicExcerpts(files, findings), ""
+}
+
+// graphExcerpts selects context from the graph. Seeds are the files
+// with static findings, weighted by severity.
+func graphExcerpts(root string, files []scan.File, findings []review.Finding, g *graph.Graph, budget graph.Budget) ([]llm.Excerpt, string, bool) {
+	seeds := map[string]int{}
+	for _, f := range findings {
+		switch f.Severity {
+		case review.SeverityCritical:
+			seeds[f.File] += 3
+		case review.SeverityWarning:
+			seeds[f.File] += 2
+		default:
+			seeds[f.File]++
+		}
+	}
+	sel := g.Select(seeds, budget)
+	if len(sel.Files) == 0 {
+		return nil, "", false
+	}
+	byRel := map[string]scan.File{}
+	for _, f := range files {
+		byRel[f.Rel] = f
+	}
+	var excerpts []llm.Excerpt
+	for _, selected := range sel.Files {
+		f, ok := byRel[selected.Path]
+		if !ok {
+			continue
+		}
+		content, err := os.ReadFile(f.Path)
+		if err != nil {
+			continue
+		}
+		text := string(content)
+		if len(text) > selected.Chars {
+			text = text[:selected.Chars] + "\n… (truncated)"
+		}
+		excerpts = append(excerpts, llm.Excerpt{Path: f.Rel, Content: text})
+	}
+	if len(excerpts) == 0 {
+		return nil, "", false
+	}
+	return excerpts, g.ContextSummary(sel), true
+}
+
+// heuristicExcerpts is the v1 selection: files with static findings
+// first (most findings first), then the largest remaining files,
+// all truncated to a bounded total.
+func heuristicExcerpts(files []scan.File, findings []review.Finding) []llm.Excerpt {
 	counts := map[string]int{}
 	for _, f := range findings {
 		counts[f.File]++
@@ -262,6 +359,73 @@ func buildExcerpts(root string, files []scan.File, findings []review.Finding) []
 		excerpts = append(excerpts, llm.Excerpt{Path: f.Rel, Content: text})
 	}
 	return excerpts
+}
+
+// runGraph implements `argus graph`: build the dependency graph and
+// print it as text (default), JSON or Graphviz DOT, including the
+// context selection a review would send to the LLM.
+func runGraph(args []string) {
+	fs := flag.NewFlagSet("graph", flag.ExitOnError)
+	format := fs.String("format", "text", "output format: text, json or dot")
+	contextTokens := fs.Int("context-tokens", graph.DefaultBudget().MaxTokens, "context budget in estimated tokens")
+	contextFiles := fs.Int("context-files", graph.DefaultBudget().MaxFiles, "max files in the selection preview")
+	seedsFlag := fs.String("seeds", "", "comma-separated files to rank the selection around")
+	outPath := fs.String("out", "", "also write the graph output to this file")
+	flagArgs, positionals := splitArgs(args, map[string]bool{
+		"format": true, "context-tokens": true, "context-files": true,
+		"seeds": true, "out": true,
+	})
+	if err := fs.Parse(flagArgs); err != nil {
+		os.Exit(2)
+	}
+	if len(positionals) != 1 {
+		fmt.Fprintln(os.Stderr, "graph requires exactly one repository path")
+		fs.Usage()
+		os.Exit(2)
+	}
+	abs, err := filepath.Abs(positionals[0])
+	if err != nil {
+		fatal(err)
+	}
+	g, err := graph.Build(abs)
+	if err != nil {
+		fatal(fmt.Errorf("cannot build graph for %s: %w", positionals[0], err))
+	}
+	seeds := map[string]int{}
+	for _, seed := range strings.Split(*seedsFlag, ",") {
+		if seed = strings.TrimSpace(seed); seed != "" {
+			seeds[filepath.ToSlash(seed)] = 1
+		}
+	}
+	sel := g.Select(seeds, graph.Budget{
+		MaxTokens:       *contextTokens,
+		MaxFiles:        *contextFiles,
+		MaxCharsPerFile: maxExcerptChars,
+	})
+	rendered, err := renderGraph(g, sel, *format)
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Print(rendered)
+	if *outPath != "" {
+		if err := writeReport(*outPath, rendered); err != nil {
+			fatal(err)
+		}
+		fmt.Fprintf(os.Stderr, "graph written to %s\n", *outPath)
+	}
+}
+
+func renderGraph(g *graph.Graph, sel graph.Selection, format string) (string, error) {
+	switch strings.ToLower(format) {
+	case "text":
+		return graph.RenderText(g, sel), nil
+	case "json":
+		return graph.RenderJSON(g, sel)
+	case "dot":
+		return graph.RenderDOT(g), nil
+	default:
+		return "", fmt.Errorf("unknown format %q (use text, json or dot)", format)
+	}
 }
 
 func fatal(err error) {
