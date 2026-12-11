@@ -68,6 +68,7 @@ type Report struct {
 	LLMNote      string    // set when the LLM step was skipped or failed, explaining why
 	FilesScanned int
 	FilesSkipped int
+	Graph        string // one-line dependency-graph summary; empty when not built
 	Findings     []Finding
 }
 

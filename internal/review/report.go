@@ -15,6 +15,9 @@ func RenderMarkdown(r *Report) string {
 	fmt.Fprintf(&b, "- **Generated:** %s\n", r.GeneratedAt.UTC().Format("2006-01-02 15:04 UTC"))
 	fmt.Fprintf(&b, "- **Provider:** %s\n", r.Provider)
 	fmt.Fprintf(&b, "- **Files scanned:** %d (%d skipped)\n", r.FilesScanned, r.FilesSkipped)
+	if r.Graph != "" {
+		fmt.Fprintf(&b, "- **Graph:** %s\n", r.Graph)
+	}
 
 	info, warning, critical := r.Counts()
 	fmt.Fprintf(&b, "- **Findings:** %d critical, %d warning, %d info\n", critical, warning, info)

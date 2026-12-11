@@ -135,3 +135,14 @@ func TestRenderMarkdownIncludesLLMNote(t *testing.T) {
 		t.Errorf("expected LLM note in report, got:\n%s", out)
 	}
 }
+
+func TestRenderMarkdownIncludesGraphLine(t *testing.T) {
+	r := &Report{
+		Target: "x", GeneratedAt: time.Now(), Provider: "static-only",
+		Graph: "3 local packages (+2 external), 4 files, 9 symbols, 12 edges",
+	}
+	out := RenderMarkdown(r)
+	if !strings.Contains(out, "- **Graph:** 3 local packages") {
+		t.Errorf("expected graph line in report, got:\n%s", out)
+	}
+}
