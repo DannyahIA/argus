@@ -150,3 +150,20 @@ func TestGeminiReviewWithStubServer(t *testing.T) {
 		t.Fatalf("unexpected findings: %+v", findings)
 	}
 }
+
+func TestBuildPromptIncludesGraphContext(t *testing.T) {
+	req := ReviewRequest{
+		Target:   "/tmp/repo",
+		Context:  "Graph: 2 local packages.\nSelected context files (ranked):\n- main.go [static findings]\n",
+		Excerpts: []Excerpt{{Path: "main.go", Content: "package main\n"}},
+	}
+	p := BuildPrompt(req)
+	for _, want := range []string{"dependency graph context", "2 local packages", "=== main.go ==="} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt missing %q\n--- prompt ---\n%s", want, p)
+		}
+	}
+	if strings.Index(p, "dependency graph context") > strings.Index(p, "=== main.go ===") {
+		t.Error("graph context should come before the excerpts")
+	}
+}

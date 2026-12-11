@@ -37,6 +37,10 @@ type ReviewRequest struct {
 	Target         string
 	StaticFindings []review.Finding
 	Excerpts       []Excerpt
+	// Context is a compact dependency-graph summary (packages,
+	// entry points, how the excerpts connect), sized for small
+	// local models. Empty when no graph was built.
+	Context string
 }
 
 // BuildPrompt renders the request as a single prompt. The model is
@@ -63,6 +67,12 @@ func BuildPrompt(req ReviewRequest) string {
 			}
 			fmt.Fprintf(&b, "- [%s] %s: %s\n", f.Category, loc, f.Message)
 		}
+		b.WriteString("\n")
+	}
+
+	if req.Context != "" {
+		b.WriteString("Repository dependency graph context (use it to understand how the excerpts connect; do not report issues about code you cannot see):\n")
+		b.WriteString(req.Context)
 		b.WriteString("\n")
 	}
 
