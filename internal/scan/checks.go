@@ -18,10 +18,9 @@ import (
 // Heuristic thresholds for the static checks. They are deliberately
 // conservative: a finding should be worth a human's attention.
 const (
-	maxFunctionLines   = 50  // a Go function longer than this is flagged
-	maxFileLines       = 500 // a file longer than this is flagged
-	maxTODOFindings    = 25  // cap so one messy repo cannot flood the report
-	maxFindingsPerFile = 50  // safety cap per file across all line checks
+	maxFunctionLines = 50  // a Go function longer than this is flagged
+	maxFileLines     = 500 // a file longer than this is flagged
+	maxTODOFindings  = 25  // cap so one messy repo cannot flood the report
 )
 
 var todoPattern = regexp.MustCompile(`\b(TODO|FIXME|HACK|XXX)\b`)

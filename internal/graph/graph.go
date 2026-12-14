@@ -170,6 +170,12 @@ func (b *builder) collect() error {
 			}
 			return nil
 		}
+		// Never follow a symlink out of the reviewed tree: the
+		// target would be parsed into the graph and its content
+		// selected as LLM context.
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
 		rel, err := filepath.Rel(b.root, p)
 		if err != nil {
 			return nil
@@ -234,8 +240,10 @@ func (b *builder) importPathFor(rel string) string {
 
 func (b *builder) parseFile(rel string) {
 	abs := filepath.Join(b.root, filepath.FromSlash(rel))
-	fi, err := os.Stat(abs)
-	if err != nil || fi.Size() > maxFileSize {
+	// Lstat, not Stat: a symlink must be refused here too, and the
+	// size cap must measure the file that will actually be read.
+	fi, err := os.Lstat(abs)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxFileSize {
 		return
 	}
 	f := &fileInfo{rel: rel, abs: abs, size: fi.Size(), imports: map[string]string{}}

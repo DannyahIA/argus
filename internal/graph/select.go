@@ -50,10 +50,20 @@ type SelectedFile struct {
 	Symbols []string `json:"symbols,omitempty"`
 }
 
+// CutFile is a relevant file the budget left out. Reporting the cut
+// makes the blind spot explicit: a call just past the cut is
+// invisible to the model, and the human should know that.
+type CutFile struct {
+	Path   string `json:"path"`
+	Score  int    `json:"score"`
+	Reason string `json:"reason"` // why it was cut: budget limits
+}
+
 // Selection is the ranked, budget-bounded context for one review.
 type Selection struct {
 	Files  []SelectedFile `json:"files"`
-	Tokens int            `json:"tokens"` // estimated excerpt tokens
+	Cut    []CutFile      `json:"cut,omitempty"` // relevant files the budget excluded, ranked
+	Tokens int            `json:"tokens"`        // estimated excerpt tokens
 	Budget Budget         `json:"budget"`
 }
 
@@ -79,12 +89,18 @@ func (g *Graph) Select(seeds map[string]int, budget Budget) Selection {
 	// accompanies the excerpts in the prompt.
 	remaining := budget.MaxTokens * 85 / 100
 	sel := Selection{Budget: budget}
+	selected := map[string]bool{}
+	reasonsCut := map[string]string{}
 	for _, f := range files {
-		if len(sel.Files) >= budget.MaxFiles || remaining <= 0 {
-			break
-		}
 		if scores[f.File] <= 0 && len(sel.Files) > 0 {
-			break // nothing relevant left; a short context is the point
+			continue // nothing relevant left; a short context is the point
+		}
+		if len(sel.Files) >= budget.MaxFiles {
+			reasonsCut[f.File] = "file limit reached"
+			continue
+		}
+		if remaining <= 0 {
+			continue
 		}
 		chars := int(f.Size)
 		if chars > budget.MaxCharsPerFile {
@@ -99,12 +115,37 @@ func (g *Graph) Select(seeds map[string]int, budget Budget) Selection {
 		tokens := EstimateTokens(chars)
 		remaining -= tokens
 		sel.Tokens += tokens
+		selected[f.File] = true
 		sel.Files = append(sel.Files, SelectedFile{
 			Path: f.File, Score: scores[f.File], Chars: chars,
 			Reasons: reasons[f.File], Symbols: g.symbolsInFile(f.File),
 		})
 	}
+	sel.Cut = cutFiles(files, scores, selected, reasonsCut)
 	return sel
+}
+
+// cutFiles lists everything relevant that did not fit, ranked, with
+// the budget limit that excluded each file.
+func cutFiles(files []Node, scores map[string]int, selected map[string]bool, reasons map[string]string) []CutFile {
+	var cut []CutFile
+	for _, f := range files {
+		if selected[f.File] || scores[f.File] <= 0 {
+			continue
+		}
+		reason := reasons[f.File]
+		if reason == "" {
+			reason = "token budget exhausted"
+		}
+		cut = append(cut, CutFile{Path: f.File, Score: scores[f.File], Reason: reason})
+	}
+	return cut
+}
+
+// FileSize returns the size of a file node, or 0 if unknown.
+func (g *Graph) FileSize(path string) int64 {
+	n, _ := g.NodeByID("file:" + path)
+	return n.Size
 }
 
 func (g *Graph) fileNodes() []Node {
@@ -254,6 +295,13 @@ func (g *Graph) scoreStructure(add func(string, int, string)) {
 			add(entry.File, 25, "entry point")
 		}
 	}
+	// Hub symbols are where change radiates from; their files earn a
+	// small centrality boost so the model sees the load-bearing code.
+	for _, hub := range g.TopHubs(10) {
+		if hub.Degree > 0 {
+			add(hub.Node.File, 5, "hub symbol")
+		}
+	}
 	for _, f := range g.fileNodes() {
 		if d := fileDegree[f.File]; d > 0 {
 			if d > 30 {
@@ -312,6 +360,11 @@ func (g *Graph) ContextSummary(sel Selection) string {
 	}
 	if edges := g.keyEdges(sel, 10); len(edges) > 0 {
 		b.WriteString("Key connections: " + strings.Join(edges, "; ") + ".\n")
+	}
+	if len(sel.Cut) > 0 {
+		// The model should know its context is partial, and what
+		// kind of thing it cannot see.
+		fmt.Fprintf(&b, "Note: %d relevant file(s) were cut by the context budget and are NOT shown.\n", len(sel.Cut))
 	}
 	out := b.String()
 	if len(out) > 1200 {

@@ -6,14 +6,18 @@
 
 **Argus is an autonomous code review agent.** Point it at a repository and it
 reviews the code the way a senior engineer would: deterministic static checks
-first (`go vet`, `go test`, long functions, missing tests, leftover TODOs),
-then an LLM pass over the most relevant files — chosen by a dependency graph
-of the codebase, so even a small local model sees how the flagged code
-connects instead of isolated excerpts — and a Markdown report with findings
-by severity, each one with file, line, and a concrete suggestion.
+first (`go vet`, long functions, missing tests, leftover TODOs),
+a deterministic scan for hardcoded secrets (masked before anything reaches
+a model), then an LLM pass over the most relevant files — chosen by a
+dependency graph of the codebase, so even a small local model sees how the
+flagged code connects instead of isolated excerpts — and a Markdown report
+with findings by severity, each one with file, line, and a concrete
+suggestion.
 
-It is **read-only by design**: it never modifies the reviewed repository, and
-the only network access is the configured LLM provider.
+Argus **never writes to the reviewed repository** itself. `--run-tests` is the
+exception to watch: it executes repository code. By default,
+network access is the configured LLM provider, plus
+whatever the Go toolchain needs to download missing modules.
 
 ## Quickstart — under 5 minutes
 
@@ -33,6 +37,9 @@ ollama pull qwen2.5-coder:7b
 # 4. Inspect the dependency graph (and the context a review would select)
 ./argus graph ./some-project
 ./argus graph ./some-project --format dot --out graph.dot   # Graphviz DOT
+
+# 5. Blast radius of changing one symbol
+./argus impact ./some-project Store.Get
 ```
 
 No LLM running? Argus still completes the review with the static findings
@@ -46,23 +53,16 @@ Reviewing the deliberately flawed demo project in `examples/demo`
 ```markdown
 # Argus Code Review — examples/demo
 
-- **Generated:** 2026-12-10 19:05 UTC
+- **Generated:** 2026-12-13 12:33 UTC
 - **Provider:** static-only
 - **Files scanned:** 2 (0 skipped)
 - **Graph:** 1 local package (+2 external), 2 files, 6 symbols, 16 edges
-- **Findings:** 1 critical, 2 warning, 4 info
-
-## Critical
-
-- `[go-test]` go test failed: FAIL example.com/demo [build failed] # example.com/demo ./main.go:77:2: fmt.Printf format %d has arg "fifty-five" of wrong type string
-  - Suggestion: Run `go test ./...` in the repository and fix the failures.
+- **Findings:** 0 critical, 1 warning, 4 info
 
 ## Warning
 
 - **main.go:18** `[long-function]` Function process is 62 lines long (over 50)
   - Suggestion: Consider splitting it into smaller functions with a single responsibility.
-- **main.go:77** `[go-vet]` fmt.Printf format %d has arg "fifty-five" of wrong type string
-  - Suggestion: Fix the issue reported by `go vet`.
 
 ## Info
 
@@ -76,7 +76,8 @@ Reviewing the deliberately flawed demo project in `examples/demo`
   - Suggestion: Add a store_test.go covering the main paths.
 ```
 
-Exit code is `1` when critical findings exist, `0` otherwise — so the
+Exit code is `1` when static checks find something critical (LLM findings are
+advisory), `2` on usage errors, `0` otherwise — so the
 command can gate a CI pipeline.
 
 ## How it works
@@ -85,7 +86,7 @@ command can gate a CI pipeline.
 flowchart LR
     CLI[cmd/argus] --> SCAN[scan: collect files]
     SCAN --> STATIC[static checks]
-    STATIC --> GO[go vet / go test]
+    STATIC --> GO[go vet / opt-in go test]
     GO --> GRAPH[graph: dependency graph + context selection]
     GRAPH --> LLM[LLM provider]
     LLM --> REPORT[review: Markdown report]
@@ -96,8 +97,9 @@ flowchart LR
 |---|---|---|
 | Collect | Walks the repo, skips `.git`, `vendor`, `node_modules`; reads code files up to 256 KiB | `internal/scan` |
 | Static checks | TODO/FIXME markers (Go comments only, via AST), long functions (>50 lines), files without tests (per-package), files >500 lines, missing README, `gofmt` | `internal/scan` |
-| Go toolchain | `go vet ./...` and `go test -json ./...` (read-only, with timeouts); skipped when Go is not installed | `internal/scan` |
-| Dependency graph | Parses Go sources with `go/ast`; nodes are packages, files and symbols, edges are imports, calls and references. Ranks files for the LLM context within a token budget | `internal/graph` |
+| Secret scan | Hardcoded API keys/tokens (known prefixes), private keys, connection strings with credentials, JWTs, high-entropy values on suspiciously named variables; also covers `.env`/YAML/JSON/TOML config. Critical findings, values never printed and masked before the LLM pass | `internal/secrets` |
+| Go toolchain | `go build -o /dev/null` and `go vet ./...`; `go test -json ./...` only with `--run-tests`, because it executes repository code. Credential-looking env vars are removed (not a sandbox) | `internal/scan` |
+| Dependency graph | Parses Go sources with `go/ast`; nodes are packages, files and symbols, edges are imports, calls and references. Ranks files for the LLM context within a token budget, reports what the budget cut, computes hub centrality, detects import cycles, answers impact queries | `internal/graph` |
 | LLM pass | Sends the graph-selected files (truncated, bounded) plus a compact graph summary to the provider; asks for a JSON array of additional findings | `internal/llm` |
 | Report | Findings sorted by severity, rendered as Markdown, printed to stdout and optionally to `--out` | `internal/review` |
 
@@ -151,12 +153,53 @@ argus graph ./my-project --format dot --out g.dot # Graphviz DOT picture
 Go is the only language the graph understands today; other languages
 (tree-sitter) are a later phase, deliberately not in this release.
 
+## Secret scan, context transparency, graph elevation (v3)
+
+**Secrets never reach the model.** Before the LLM pass, a deterministic,
+no-LLM scan hunts for hardcoded sensitive values in source and config
+files (`.env`, YAML, JSON, TOML, INI, PEM/key files): known credential
+formats (API keys, GitHub/GitLab/Slack/Google/AWS/Stripe/SendGrid/npm
+tokens, JWTs, private-key blocks), connection strings with embedded
+passwords, and high-entropy strings assigned to suspiciously named
+variables (`password`, `api_key`, `token`, ...). Findings are
+**critical**, reported by kind and location with a masked preview —
+never the value — and detected values are replaced with
+`[REDACTED:<kind>]` in every excerpt sent to the provider. A review tool
+should never ship your secrets to a model API in order to tell you that
+you hardcoded them. Obvious placeholders (`your-api-key-here`,
+`changeme`, test fixtures) and environment lookups do not fire.
+Neither do names that merely contain a keyword (`author` is not
+`auth`) or hold a digest (`passwordHash`). Symlinked files are never
+followed out of the reviewed tree. `--no-secrets` disables the scan
+and the masking.
+
+**The blind spot is explicit.** A fixed context budget has a sharp edge:
+a call just past the cut is not deprioritised, it is invisible to the
+model. So the report now lists the relevant files the budget cut —
+ranked, with scores and the limit that excluded them — and the model
+itself is told its context is partial. Raise `--context-tokens` when
+your model can take more.
+
+**The graph answers questions.** `argus graph` now ranks **hub symbols
+and packages** by centrality (degree, split in/out) — the load-bearing
+code where change radiates from — and hub files earn a small boost in
+context selection. Import cycles between local packages are reported in
+the graph output and as review warnings. And a new command gives the
+blast radius of a change:
+
+```bash
+argus impact ./my-project Store.Get            # who depends on it, transitively
+argus impact ./my-project Store.Get --depth 2 --format json
+```
+
 ## Providers
 
 | Provider | Command | Setup |
 |---|---|---|
 | Ollama (default) | `--provider ollama --model qwen2.5-coder:7b` | `ollama serve`, then `ollama pull qwen2.5-coder:7b`. Host via `OLLAMA_HOST` (default `http://localhost:11434`). |
 | Gemini | `--provider gemini` | Export `GEMINI_API_KEY` (get one at https://aistudio.google.com/apikey). Default model `gemini-2.0-flash`. |
+
+Argus sizes Ollama’s `num_ctx` from the prompt (8k minimum); set `OLLAMA_NUM_CTX` to override it.
 
 To add a provider, implement the `llm.Provider` interface (one method:
 `Review`) — nothing else in the codebase changes.
@@ -170,6 +213,8 @@ argus review <path-to-repo> [flags]
   --model <name>             model name (defaults per provider)
   --out <file>               also write the Markdown report to this file
   --no-llm                   static checks only, no LLM call
+  --run-tests                also run go test (executes repository code)
+  --no-secrets               skip the hardcoded-secret scan and masking
   --context-tokens <n>       LLM context budget in estimated tokens (default 3000)
   --context-files <n>        max files sent to the LLM (default 5)
   --no-graph                 skip the dependency graph; v1 excerpt selection
@@ -181,12 +226,17 @@ argus graph <path-to-repo> [flags]
   --context-files <n>        max files in the selection preview (default 5)
   --seeds <a.go,b.go>        files to rank the selection around
   --out <file>               also write the graph output to this file
+
+argus impact <path-to-repo> <symbol> [flags]
+
+  --depth <n>                transitive dependent depth (default 3)
+  --format text|json         output format (default "text")
 ```
 
 ## Design notes
 
 - **Read-only.** Argus never writes to the reviewed repository. The only
-  commands it runs are `go vet` and `go test`.
+  command it runs by default is `go vet`; `--run-tests` executes repository code.
 - **Stdlib only.** Zero external dependencies — `go build` works offline
   and the binary is a single static file.
 - **Bounded, graph-selected LLM context.** By default the model
@@ -208,15 +258,6 @@ precisely so the tool has something real to find.
 
 ## What's next (deliberately out of scope for now)
 
-- **v3 — secret scan before the LLM ever sees the code.** A
-  deterministic, no-LLM pass over the selected files hunting for
-  hardcoded sensitive values: API keys, tokens, passwords, private
-  keys, connection strings with credentials, high-entropy strings
-  assigned to suspiciously named variables. Findings are reported as
-  critical, and the values are masked in the context sent to the LLM
-  provider — a review tool should never ship your secrets to a model
-  API in order to tell you that you hardcoded them. Pattern- and
-  entropy-based, standard library only, like everything else here.
 - More languages in the dependency graph (tree-sitter: TypeScript,
   Python, PHP, Rust), one language at a time
 - Reviewing a pull request / git diff instead of a whole repository

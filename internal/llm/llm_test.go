@@ -167,3 +167,45 @@ func TestBuildPromptIncludesGraphContext(t *testing.T) {
 		t.Error("graph context should come before the excerpts")
 	}
 }
+
+func TestGeminiKeyNeverInTransportError(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "not-a-real-key-123")
+	t.Setenv("GEMINI_API_BASE_URL", "http://127.0.0.1:1")
+	g, err := NewGemini("m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.Review(context.Background(), ReviewRequest{})
+	if err == nil || strings.Contains(err.Error(), "not-a-real-key-123") {
+		t.Fatalf("key leaked or no error: %v", err)
+	}
+}
+
+func TestParseFindingsIgnoresBracketsInProse(t *testing.T) {
+	array := `[{"file":"a.go","message":"m"}]`
+	for _, raw := range []string{
+		array + "\nSee [REDACTED:api-key] above.",
+		"Checked [a.go] and []. Result: " + array,
+	} {
+		if got, err := ParseFindings(raw); err != nil || len(got) != 1 {
+			t.Errorf("%q: got %d, %v", raw, len(got), err)
+		}
+	}
+}
+
+func TestOllamaSendsContextWindow(t *testing.T) {
+	var sent ollamaRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		_, _ = w.Write([]byte(`{"response":"[]"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+	t.Setenv("OLLAMA_NUM_CTX", "")
+	if _, err := NewOllama("m").Review(context.Background(), ReviewRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Options.NumCtx < 8192 {
+		t.Fatalf("num_ctx = %d", sent.Options.NumCtx)
+	}
+}

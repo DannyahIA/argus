@@ -26,13 +26,14 @@ func RenderText(g *Graph, sel Selection) string {
 		b.WriteString(line + "\n")
 	}
 	writeEntryPoints(&b, g)
-	writeTopSymbols(&b, g)
+	writeHubs(&b, g)
 	if imports := g.importLines(); len(imports) > 0 {
 		b.WriteString("\nLocal imports:\n")
 		for _, line := range imports {
 			b.WriteString(line + "\n")
 		}
 	}
+	writeCycles(&b, g)
 	writeSelection(&b, sel)
 	return b.String()
 }
@@ -52,15 +53,38 @@ func writeEntryPoints(b *strings.Builder, g *Graph) {
 	}
 }
 
-func writeTopSymbols(b *strings.Builder, g *Graph) {
-	top := g.TopSymbols(15)
-	if len(top) == 0 {
+// writeHubs lists the most central symbols and packages: the
+// load-bearing code where change radiates from.
+func writeHubs(b *strings.Builder, g *Graph) {
+	hubs := g.TopHubs(15)
+	if len(hubs) > 0 {
+		b.WriteString("\nHub symbols (centrality):\n")
+		for _, h := range hubs {
+			fmt.Fprintf(b, "  %-40s degree %-3d (in %d, out %d) %s:%d\n",
+				h.Node.Name, h.Degree, h.In, h.Out, h.Node.File, h.Node.Line)
+		}
+	}
+	pkgs := g.PackageCentrality()
+	if len(pkgs) > 0 {
+		b.WriteString("\nHub packages (centrality):\n")
+		for i, h := range pkgs {
+			if i >= 10 {
+				break
+			}
+			fmt.Fprintf(b, "  %-55s degree %-3d (in %d, out %d)\n",
+				h.Node.Package, h.Degree, h.In, h.Out)
+		}
+	}
+}
+
+func writeCycles(b *strings.Builder, g *Graph) {
+	cycles := g.ImportCycles()
+	if len(cycles) == 0 {
 		return
 	}
-	degree := g.Degree()
-	b.WriteString("\nMost connected symbols:\n")
-	for _, s := range top {
-		fmt.Fprintf(b, "  %-40s degree %-3d %s:%d\n", s.Name, degree[s.ID], s.File, s.Line)
+	b.WriteString("\nImport cycles:\n")
+	for _, cycle := range cycles {
+		fmt.Fprintf(b, "  %s -> %s\n", strings.Join(cycle, " -> "), cycle[0])
 	}
 }
 
@@ -72,6 +96,17 @@ func writeSelection(b *strings.Builder, sel Selection) {
 	}
 	for _, f := range sel.Files {
 		fmt.Fprintf(b, "  %-45s score %-4d %s\n", f.Path, f.Score, strings.Join(f.Reasons, "; "))
+	}
+	if len(sel.Cut) > 0 {
+		// The blind spot, explicit: relevant files the budget cut.
+		fmt.Fprintf(b, "\nCut by budget (%d relevant file(s) not shown to the model):\n", len(sel.Cut))
+		for i, f := range sel.Cut {
+			if i >= 20 {
+				fmt.Fprintf(b, "  … and %d more\n", len(sel.Cut)-20)
+				break
+			}
+			fmt.Fprintf(b, "  %-45s score %-4d %s\n", f.Path, f.Score, f.Reason)
+		}
 	}
 }
 
@@ -153,12 +188,20 @@ func (g *Graph) importLines() []string {
 	return lines
 }
 
-// RenderJSON renders the graph and selection as indented JSON.
+// RenderJSON renders the graph, selection, hubs and cycles as
+// indented JSON.
 func RenderJSON(g *Graph, sel Selection) (string, error) {
 	payload := struct {
-		Graph     *Graph    `json:"graph"`
-		Selection Selection `json:"selection"`
-	}{Graph: g, Selection: sel}
+		Graph        *Graph     `json:"graph"`
+		Selection    Selection  `json:"selection"`
+		Hubs         []Hub      `json:"hubs,omitempty"`
+		PackageHubs  []Hub      `json:"package_hubs,omitempty"`
+		ImportCycles [][]string `json:"import_cycles,omitempty"`
+	}{
+		Graph: g, Selection: sel,
+		Hubs: g.TopHubs(15), PackageHubs: g.PackageCentrality(),
+		ImportCycles: g.ImportCycles(),
+	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return "", err

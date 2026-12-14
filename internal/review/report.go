@@ -28,15 +28,22 @@ func RenderMarkdown(r *Report) string {
 
 	if len(r.Findings) == 0 {
 		b.WriteString("\nNo findings — nice work.\n")
+		writeContext(&b, r)
 		return b.String()
 	}
 
+	writeFindings(&b, r.Findings)
+	writeContext(&b, r)
+	return b.String()
+}
+
+func writeFindings(b *strings.Builder, findings []Finding) {
 	for _, sev := range []Severity{SeverityCritical, SeverityWarning, SeverityInfo} {
-		group := filterBySeverity(r.Findings, sev)
+		group := filterBySeverity(findings, sev)
 		if len(group) == 0 {
 			continue
 		}
-		fmt.Fprintf(&b, "\n## %s\n\n", capitalize(sev.String()))
+		fmt.Fprintf(b, "\n## %s\n\n", capitalize(sev.String()))
 		for _, f := range group {
 			loc := f.File
 			if f.Line > 0 {
@@ -45,17 +52,43 @@ func RenderMarkdown(r *Report) string {
 			if loc == "" {
 				// Repository-wide finding (e.g. a toolchain failure):
 				// no location to show, only the category.
-				fmt.Fprintf(&b, "- `[%s]` %s\n", f.Category, f.Message)
+				fmt.Fprintf(b, "- `[%s]` %s\n", f.Category, f.Message)
 			} else {
-				fmt.Fprintf(&b, "- **%s** `[%s]` %s\n", loc, f.Category, f.Message)
+				fmt.Fprintf(b, "- **%s** `[%s]` %s\n", loc, f.Category, f.Message)
 			}
 			if f.Suggestion != "" {
-				fmt.Fprintf(&b, "  - Suggestion: %s\n", f.Suggestion)
+				fmt.Fprintf(b, "  - Suggestion: %s\n", f.Suggestion)
 			}
 		}
 	}
+}
 
-	return b.String()
+// writeContext makes the limits of the LLM context explicit.
+func writeContext(b *strings.Builder, r *Report) {
+	if len(r.Truncated) > 0 {
+		b.WriteString("\n## Context truncated by budget\n\nOnly the beginning of these files fits the LLM context:\n\n")
+		for _, path := range r.Truncated {
+			fmt.Fprintf(b, "- **%s**\n", path)
+		}
+	}
+	writeCut(b, r.Cut)
+}
+
+// writeCut lists the relevant files the context budget excluded, so
+// what the model could not see is explicit rather than silent.
+func writeCut(b *strings.Builder, cut []CutFile) {
+	if len(cut) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "\n## Context cut by budget\n\n")
+	fmt.Fprintf(b, "%d relevant file(s) ranked for the LLM context but did not fit the budget and are left out of the LLM context:\n\n", len(cut))
+	for i, f := range cut {
+		if i >= 20 {
+			fmt.Fprintf(b, "- … and %d more\n", len(cut)-20)
+			break
+		}
+		fmt.Fprintf(b, "- **%s** (score %d, %s)\n", f.Path, f.Score, f.Reason)
+	}
 }
 
 func filterBySeverity(findings []Finding, sev Severity) []Finding {

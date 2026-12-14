@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,9 +51,14 @@ func (o *Ollama) Name() string {
 }
 
 type ollamaRequest struct {
-	Model  string `json:"model"`
-	Prompt string `json:"prompt"`
-	Stream bool   `json:"stream"`
+	Model   string        `json:"model"`
+	Prompt  string        `json:"prompt"`
+	Stream  bool          `json:"stream"`
+	Options ollamaOptions `json:"options"`
+}
+
+type ollamaOptions struct {
+	NumCtx int `json:"num_ctx"`
 }
 
 type ollamaResponse struct {
@@ -60,12 +66,28 @@ type ollamaResponse struct {
 	Error    string `json:"error"`
 }
 
+// contextWindow sizes num_ctx for the prompt. Without it Ollama uses
+// its own default (4k on small GPUs) and silently truncates. The
+// estimate is pessimistic (3 bytes per token) and leaves room for
+// the answer, rounded up to a multiple of 4096 with an 8k floor.
+// OLLAMA_NUM_CTX overrides it, for machines short on memory.
+func contextWindow(prompt string) int {
+	if n, err := strconv.Atoi(os.Getenv("OLLAMA_NUM_CTX")); err == nil && n > 0 {
+		return n
+	}
+	const step, floor, answer = 4096, 8192, 2048
+	need := len(prompt)/3 + answer
+	return max(floor, (need+step-1)/step*step)
+}
+
 // Review implements Provider.
 func (o *Ollama) Review(ctx context.Context, req ReviewRequest) ([]review.Finding, error) {
+	prompt := BuildPrompt(req)
 	body, err := json.Marshal(ollamaRequest{
-		Model:  o.Model,
-		Prompt: BuildPrompt(req),
-		Stream: false,
+		Model:   o.Model,
+		Prompt:  prompt,
+		Stream:  false,
+		Options: ollamaOptions{NumCtx: contextWindow(prompt)},
 	})
 	if err != nil {
 		return nil, err

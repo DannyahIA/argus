@@ -47,7 +47,13 @@ func (b *builder) indexImports(f *fileInfo) {
 			Package: importPath, External: !local,
 		})
 		b.addEdge("file:"+f.rel, pkgID, EdgeImports)
-		b.addEdge(packageID(f.pkgPath, f.pkgName), pkgID, EdgeImports)
+		// External test packages (package foo_test) share foo's
+		// import path, so their imports must not become package
+		// edges: foo_test -> helper -> foo is not a cycle. The
+		// file-level edge above keeps the dependency visible.
+		if !strings.HasSuffix(f.pkgName, "_test") {
+			b.addEdge(packageID(f.pkgPath, f.pkgName), pkgID, EdgeImports)
+		}
 	}
 }
 

@@ -144,6 +144,12 @@ func (b *builder) noteShortVars(d declInfo, node *ast.AssignStmt, locals map[str
 			continue
 		}
 		rhs := node.Rhs[i]
+		// x, err := pkg.New(): take x's type from New's first result.
+		if call, ok := rhs.(*ast.CallExpr); ok && i == 0 {
+			if ref, ok := b.resultType(d, call, varTypes); ok {
+				varTypes[ident.Name] = ref
+			}
+		}
 		if unary, ok := rhs.(*ast.UnaryExpr); ok {
 			rhs = unary.X
 		}
@@ -227,4 +233,27 @@ func (b *builder) resolveIdentRef(d declInfo, ident *ast.Ident) {
 	if id, ok := b.lookupSymbol(d.file.pkgPath, ident.Name); ok && id != d.nodeID {
 		b.addEdge(d.nodeID, id, EdgeReferences)
 	}
+}
+
+// resultType reads the declared type of the first result of the
+// function or method a call targets.
+func (b *builder) resultType(d declInfo, call *ast.CallExpr, varTypes map[string]typeRef) (typeRef, bool) {
+	var id string
+	var ok bool
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		id, ok = b.lookupSymbol(d.file.pkgPath, fun.Name)
+	case *ast.SelectorExpr:
+		id, ok = b.resolveSelector(d, fun, varTypes, false)
+	}
+	if !ok {
+		return typeRef{}, false
+	}
+	for _, target := range b.decls {
+		fn, isFunc := target.decl.(*ast.FuncDecl)
+		if isFunc && target.nodeID == id && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+			return b.exprTypeRef(target.file, fn.Type.Results.List[0].Type)
+		}
+	}
+	return typeRef{}, false
 }

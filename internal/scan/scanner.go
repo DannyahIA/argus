@@ -79,6 +79,16 @@ func Collect(root string) (files []File, skipped int, err error) {
 		if !CodeExtensions[ext] {
 			return nil
 		}
+		// Never follow a symlink out of the reviewed tree: the
+		// target's content would be scanned and sent to the LLM
+		// provider as if it were part of the repository. Only
+		// regular files are collected, which also keeps the size
+		// check honest — lstat on a link measures the link, not
+		// the (possibly huge) target.
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			skipped++
+			return nil
+		}
 		fi, err := d.Info()
 		if err != nil {
 			skipped++

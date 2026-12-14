@@ -256,3 +256,30 @@ func TestIsGoProject(t *testing.T) {
 		t.Error("empty dir must not be a Go project")
 	}
 }
+
+// B2: a symlinked source file must not be collected — its target
+// lives outside the reviewed tree and would be sent to the LLM.
+func TestCollectSkipsSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	target := filepath.Join(outside, "evil.go")
+	if err := os.WriteFile(target, []byte("package evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "link.go")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	files, skipped, err := Collect(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Rel != "main.go" {
+		t.Fatalf("expected only main.go, got %+v", files)
+	}
+	if skipped != 1 {
+		t.Errorf("symlink should count as skipped, got %d", skipped)
+	}
+}

@@ -97,14 +97,9 @@ type llmFinding struct {
 // or add a sentence around it, so the parser looks for the first '['
 // and the last ']' instead of requiring a clean document.
 func ParseFindings(raw string) ([]review.Finding, error) {
-	start := strings.Index(raw, "[")
-	end := strings.LastIndex(raw, "]")
-	if start < 0 || end < 0 || end <= start {
-		return nil, fmt.Errorf("no JSON array found in model output")
-	}
-	var parsed []llmFinding
-	if err := json.Unmarshal([]byte(raw[start:end+1]), &parsed); err != nil {
-		return nil, fmt.Errorf("could not parse model output as JSON: %w", err)
+	parsed, err := extractArray(raw)
+	if err != nil {
+		return nil, err
 	}
 	findings := make([]review.Finding, 0, len(parsed))
 	for _, p := range parsed {
@@ -122,6 +117,36 @@ func ParseFindings(raw string) ([]review.Finding, error) {
 		})
 	}
 	return findings, nil
+}
+
+// extractArray finds the findings array inside free-form model
+// output. Prose around it may contain brackets ("[REDACTED:...]",
+// "[a.go]"), so every "[" is tried; the first non-empty array wins,
+// and an empty one counts only if nothing better follows.
+func extractArray(raw string) ([]llmFinding, error) {
+	empty := false
+	var lastErr error
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '[' {
+			continue
+		}
+		var parsed []llmFinding
+		if err := json.NewDecoder(strings.NewReader(raw[i:])).Decode(&parsed); err != nil {
+			lastErr = err
+			continue
+		}
+		if len(parsed) > 0 {
+			return parsed, nil
+		}
+		empty = true
+	}
+	if empty {
+		return nil, nil
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("could not parse model output as JSON: %w", lastErr)
+	}
+	return nil, fmt.Errorf("no JSON array found in model output")
 }
 
 func firstNonEmpty(values ...string) string {

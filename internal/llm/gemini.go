@@ -93,13 +93,15 @@ func (g *Gemini) Review(ctx context.Context, req ReviewRequest) ([]review.Findin
 		return nil, err
 	}
 
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s",
-		geminiBaseURL(), url.PathEscape(g.Model), url.QueryEscape(g.APIKey))
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent",
+		geminiBaseURL(), url.PathEscape(g.Model))
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	// Never in the URL: transport errors echo the full URL into reports.
+	httpReq.Header.Set("x-goog-api-key", g.APIKey)
 
 	resp, err := g.Client.Do(httpReq)
 	if err != nil {

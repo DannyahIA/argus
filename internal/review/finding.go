@@ -60,6 +60,14 @@ type Finding struct {
 	Source     string // "static" or "llm"
 }
 
+// CutFile is a relevant file the LLM context budget excluded. The
+// report lists them so the model's blind spot is explicit.
+type CutFile struct {
+	Path   string
+	Score  int
+	Reason string
+}
+
 // Report is the complete result of reviewing one repository.
 type Report struct {
 	Target       string    // repository path as given on the command line
@@ -68,7 +76,9 @@ type Report struct {
 	LLMNote      string    // set when the LLM step was skipped or failed, explaining why
 	FilesScanned int
 	FilesSkipped int
-	Graph        string // one-line dependency-graph summary; empty when not built
+	Graph        string    // one-line dependency-graph summary; empty when not built
+	Cut          []CutFile // relevant files cut by the context budget, ranked
+	Truncated    []string  // selected files only partially inside the budget
 	Findings     []Finding
 }
 
@@ -87,11 +97,16 @@ func (r *Report) Counts() (info, warning, critical int) {
 	return info, warning, critical
 }
 
-// HasCritical reports whether the review found anything critical.
-// The CLI uses this for its exit code.
+// HasCritical reports whether a deterministic check found something
+// critical. The CLI uses this for its exit code; model findings are
+// advisory, since they can be hallucinated or prompt-injected.
 func (r *Report) HasCritical() bool {
-	_, _, critical := r.Counts()
-	return critical > 0
+	for _, f := range r.Findings {
+		if f.Severity == SeverityCritical && f.Source != "llm" {
+			return true
+		}
+	}
+	return false
 }
 
 // SortFindings orders findings deterministically: critical first, then

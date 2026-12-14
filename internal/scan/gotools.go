@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -27,9 +28,10 @@ func runGoFmt(paths []string) []string {
 	cmd := exec.CommandContext(ctx, "gofmt", args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return nil // gofmt missing or failing: skip the check
-	}
+	// gofmt exits non-zero when any one file has a syntax error but
+	// still lists the others, so the output is used either way. A
+	// missing gofmt simply produces none.
+	_ = cmd.Run()
 	var unformatted []string
 	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
 		if line != "" {
@@ -47,6 +49,22 @@ func goToolAvailable() bool {
 	return err == nil
 }
 
+var sensitiveEnv = regexp.MustCompile(`(?i)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)`)
+
+// toolEnv is the environment for go commands on reviewed code:
+// credential-looking variables are dropped and no other toolchain is
+// downloaded. This limits exposure; it is not a sandbox.
+func toolEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if !sensitiveEnv.MatchString(name) {
+			env = append(env, kv)
+		}
+	}
+	return append(env, "GOTOOLCHAIN=local")
+}
+
 // vetLine matches `go vet` output lines: file.go:line:col: message
 var vetLine = regexp.MustCompile(`^(.+\.go):(\d+):\d+:\s*(.*)$`)
 
@@ -54,7 +72,7 @@ var vetLine = regexp.MustCompile(`^(.+\.go):(\d+):\d+:\s*(.*)$`)
 // reported issue into a warning finding. A clean run returns no
 // findings. When the Go toolchain is unavailable the check is skipped
 // (nil), not faked.
-func RunGoVet(ctx context.Context, root string) []review.Finding {
+func RunGoVet(ctx context.Context, root string, redact func(string) string) []review.Finding {
 	if !goToolAvailable() {
 		return nil
 	}
@@ -62,11 +80,12 @@ func RunGoVet(ctx context.Context, root string) []review.Finding {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "vet", "./...")
 	cmd.Dir = root
+	cmd.Env = append(toolEnv(), "CGO_ENABLED=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	combined := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
+	combined := redact(strings.TrimSpace(stdout.String() + "\n" + stderr.String()))
 	if err == nil {
 		return nil
 	}
@@ -125,7 +144,7 @@ type testEvent struct {
 // plain text output does not reliably attribute a failing test to its
 // package (the FAIL line comes after the test lines). When the Go
 // toolchain is unavailable the check is skipped (nil), not faked.
-func RunGoTest(ctx context.Context, root string) []review.Finding {
+func RunGoTest(ctx context.Context, root string, redact func(string) string) []review.Finding {
 	if !goToolAvailable() {
 		return nil
 	}
@@ -133,6 +152,7 @@ func RunGoTest(ctx context.Context, root string) []review.Finding {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "test", "-json", "./...")
 	cmd.Dir = root
+	cmd.Env = toolEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -141,7 +161,7 @@ func RunGoTest(ctx context.Context, root string) []review.Finding {
 	}
 	failedTests := parseFailingTests(stdout.Bytes())
 	if len(failedTests) == 0 {
-		return []review.Finding{testFallbackFinding(stdout.String(), stderr.String())}
+		return []review.Finding{testFallbackFinding(stdout.String(), stderr.String(), redact)}
 	}
 	var findings []review.Finding
 	for pkg, tests := range failedTests {
@@ -184,13 +204,14 @@ func parseFailingTests(jsonOutput []byte) map[string][]string {
 // message. The raw output of `go test -json` is a stream of JSON
 // events, so the human-readable text is extracted from the Output
 // fields instead of dumping JSON into the report.
-func testFallbackFinding(stdout, stderr string) review.Finding {
+func testFallbackFinding(stdout, stderr string, redact func(string) string) review.Finding {
 	// On a build failure, `go test -json` emits only the FAIL line in
 	// the JSON stream; the compiler error itself goes to stderr.
 	text := extractTestOutput(stdout)
 	if se := strings.TrimSpace(stderr); se != "" {
 		text = strings.TrimSpace(text + "\n" + se)
 	}
+	text = redact(text)
 	msg := "go test failed"
 	if strings.TrimSpace(text) != "" {
 		msg += ": " + oneLine(truncate(strings.TrimSpace(text), 500))
@@ -243,4 +264,30 @@ func truncate(s string, max int) string {
 // command output fits on one Markdown list line.
 func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// RunGoBuild compiles the non-test packages, discarding the output.
+// It runs no repository code. go vet reports compile errors only as
+// warnings, so without this a broken build would pass the gate when
+// tests are not run.
+func RunGoBuild(ctx context.Context, root string, redact func(string) string) []review.Finding {
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", os.DevNull, "./...")
+	cmd.Dir = root
+	cmd.Env = append(toolEnv(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	text := redact(strings.TrimSpace(string(out)))
+	if len(text) > 500 {
+		text = text[:500] + "..."
+	}
+	return []review.Finding{{
+		Severity:   review.SeverityCritical,
+		File:       "go.mod",
+		Category:   "go-build",
+		Message:    "go build failed: " + text,
+		Suggestion: "Fix the compile errors (or the missing dependencies).",
+		Source:     "go-build",
+	}}
 }

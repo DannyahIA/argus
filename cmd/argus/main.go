@@ -3,11 +3,14 @@
 // Usage:
 //
 //	argus review <path-to-repo> [--provider ollama|gemini] [--model <name>] [--out report.md] [--no-llm]
+//	argus graph <path-to-repo> [--format text|json|dot]
+//	argus impact <path-to-repo> <symbol> [--depth 3] [--format text|json]
 //
-// It is read-only by design: it never modifies the reviewed repository.
-// The only commands it runs are `go vet` and `go test`, which do not
-// change source files. The only network access is the configured LLM
-// provider.
+// Argus itself never writes to the reviewed repository. By default it
+// only runs `go vet`; --run-tests also runs `go test`, which executes
+// the repository's code and can do anything your user can. The only network access is the configured LLM
+// provider, and detected secrets are masked before anything is sent
+// to it.
 //
 // Exit code is 0 when no critical findings exist, 1 otherwise, so the
 // tool can gate a CI pipeline. Use --out to save the Markdown report.
@@ -27,6 +30,7 @@ import (
 	"github.com/DannyahIA/argus/internal/llm"
 	"github.com/DannyahIA/argus/internal/review"
 	"github.com/DannyahIA/argus/internal/scan"
+	"github.com/DannyahIA/argus/internal/secrets"
 )
 
 // Limits for what is sent to the LLM. The model gets context, not the
@@ -48,6 +52,8 @@ func main() {
 		runReview(os.Args[2:])
 	case "graph":
 		runGraph(os.Args[2:])
+	case "impact":
+		runImpact(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -62,29 +68,50 @@ func usage() {
 
 Usage:
   argus review <path-to-repo> [flags]
+  argus graph <path-to-repo> [flags]
+  argus impact <path-to-repo> <symbol> [flags]
 
-Flags:
+Review flags:
   --provider ollama|gemini   LLM provider (default "ollama")
   --model <name>             model name (default: qwen2.5-coder:7b for ollama, gemini-2.0-flash for gemini)
   --out <file>               also write the Markdown report to this file
   --no-llm                   static checks only, no LLM call
+  --run-tests                also run go test (executes repository code)
+  --no-secrets               skip the hardcoded-secret scan and masking
+  --context-tokens <n>       LLM context budget in estimated tokens (default 3000)
+  --context-files <n>        max files sent to the LLM (default 5)
+  --no-graph                 do not build the dependency graph
+
+Graph flags:
+  --format text|json|dot     output format (default "text")
+  --seeds <a.go,b.go>        files to rank the selection around
+  --context-tokens <n>       context budget for the selection preview
+  --context-files <n>        max files in the selection preview
+  --out <file>               also write the graph output to this file
+
+Impact flags:
+  --depth <n>                transitive dependent depth (default 3)
+  --format text|json         output format (default "text")
 
 Examples:
   argus review ./my-project
   argus review ./my-project --provider gemini --out review.md
   argus review ./my-project --no-llm
+  argus graph ./my-project
+  argus impact ./my-project Store.Get
 
 Environment:
   OLLAMA_HOST     Ollama base URL (default http://localhost:11434)
   GEMINI_API_KEY  API key for --provider gemini
 
-Exit code is 0 when no critical findings exist, 1 otherwise.
+Exit code is 1 on critical static findings (LLM findings are advisory),
+2 on usage errors, 0 otherwise.
 `)
 }
 
 func runReview(args []string) {
 	target, outPath, opts := parseReviewArgs(args)
-	abs, err := filepath.Abs(target)
+	abs, err := resolveRoot(target)
 	if err != nil {
 		fatal(err)
 	}
@@ -112,8 +139,10 @@ func parseReviewArgs(args []string) (target, outPath string, opts reviewOptions)
 	model := fs.String("model", "", "model name (defaults per provider)")
 	out := fs.String("out", "", "also write the Markdown report to this file")
 	noLLM := fs.Bool("no-llm", false, "skip the LLM step, static checks only")
+	noSecrets := fs.Bool("no-secrets", false, "skip the hardcoded-secret scan and masking")
 	contextTokens := fs.Int("context-tokens", graph.DefaultBudget().MaxTokens, "LLM context budget in estimated tokens")
 	contextFiles := fs.Int("context-files", graph.DefaultBudget().MaxFiles, "max files sent to the LLM")
+	runTests := fs.Bool("run-tests", false, "run go test: EXECUTES code from the reviewed repository")
 	noGraph := fs.Bool("no-graph", false, "do not build the dependency graph")
 
 	flagArgs, positionals := splitArgs(args, map[string]bool{
@@ -128,11 +157,16 @@ func parseReviewArgs(args []string) (target, outPath string, opts reviewOptions)
 		fs.Usage()
 		os.Exit(2)
 	}
+	if err := validProvider(*providerName); err != nil && !*noLLM {
+		fatal(err)
+	}
 	return positionals[0], *out, reviewOptions{
+		runTests:     *runTests,
 		providerName: *providerName,
 		model:        *model,
 		noLLM:        *noLLM,
 		noGraph:      *noGraph,
+		noSecrets:    *noSecrets,
 		budget: graph.Budget{
 			MaxTokens:       *contextTokens,
 			MaxFiles:        *contextFiles,
@@ -146,6 +180,8 @@ type reviewOptions struct {
 	model        string
 	noLLM        bool
 	noGraph      bool
+	noSecrets    bool
+	runTests     bool
 	budget       graph.Budget
 }
 
@@ -162,12 +198,8 @@ func runPhases(abs, target string, opts reviewOptions) *review.Report {
 	// 2. Deterministic static checks.
 	findings := scan.RunStaticChecks(abs, files)
 
-	// 3. Go toolchain checks (read-only) when applicable.
 	ctx := context.Background()
-	if scan.IsGoProject(abs) {
-		findings = append(findings, scan.RunGoVet(ctx, abs)...)
-		findings = append(findings, scan.RunGoTest(ctx, abs)...)
-	}
+	findings, redact := checkPhase(ctx, abs, findings, opts)
 
 	report := &review.Report{
 		Target:       target,
@@ -180,30 +212,64 @@ func runPhases(abs, target string, opts reviewOptions) *review.Report {
 	// a one-line summary to the report. Failure degrades to v1
 	// behaviour, never blocks the review.
 	var g *graph.Graph
+	var sel graph.Selection
 	if !opts.noGraph {
-		if built, err := graph.Build(abs); err == nil && len(built.Nodes) > 0 {
-			g = built
-			report.Graph = g.Summary()
-		}
+		g, sel, findings = graphPhase(abs, findings, opts, report)
 	}
 
 	// 5. LLM pass, unless disabled.
 	if opts.noLLM {
 		report.Provider = "static-only"
 	} else {
-		findings = runLLMPhase(ctx, abs, files, findings, opts, g, report)
+		findings = runLLMPhase(ctx, abs, files, findings, opts, g, sel, report)
 	}
 
+	// Single choke point: nothing reaches the report unredacted.
+	redactFindings(findings, redact)
+	report.LLMNote = redact(report.LLMNote)
 	review.SortFindings(findings)
 	report.Findings = findings
 	return report
+}
+
+// graphPhase builds the dependency graph, records its summary and
+// import-cycle findings, and selects the LLM context. Selection runs
+// even for static-only reviews so the report can list what the
+// budget would cut. A failed build degrades to no graph.
+func graphPhase(abs string, findings []review.Finding, opts reviewOptions, report *review.Report) (*graph.Graph, graph.Selection, []review.Finding) {
+	built, err := graph.Build(abs)
+	if err != nil || len(built.Nodes) == 0 {
+		return nil, graph.Selection{}, findings
+	}
+	report.Graph = built.Summary()
+	for _, cycle := range built.ImportCycles() {
+		findings = append(findings, review.Finding{
+			Severity:   review.SeverityWarning,
+			Category:   "import-cycle",
+			Message:    "Import cycle: " + strings.Join(cycle, " -> ") + " -> " + cycle[0],
+			Suggestion: "Break the cycle by extracting the shared types into a third package both sides can import.",
+			Source:     "static",
+		})
+	}
+	sel := built.Select(seedWeights(findings), opts.budget)
+	for _, f := range sel.Files {
+		if int64(f.Chars) < built.FileSize(f.Path) {
+			report.Truncated = append(report.Truncated, f.Path)
+		}
+	}
+	for _, cut := range sel.Cut {
+		report.Cut = append(report.Cut, review.CutFile{
+			Path: cut.Path, Score: cut.Score, Reason: cut.Reason,
+		})
+	}
+	return built, sel, findings
 }
 
 // runLLMPhase runs the LLM review step. On any failure it degrades
 // gracefully to a static-only report, recording the reason in the
 // report and on stderr — the review still completes instead of dying
 // because a local model is not running.
-func runLLMPhase(ctx context.Context, abs string, files []scan.File, findings []review.Finding, opts reviewOptions, g *graph.Graph, report *review.Report) []review.Finding {
+func runLLMPhase(ctx context.Context, abs string, files []scan.File, findings []review.Finding, opts reviewOptions, g *graph.Graph, sel graph.Selection, report *review.Report) []review.Finding {
 	provider, err := buildProvider(opts.providerName, opts.model)
 	if err != nil {
 		return staticOnly(report, findings, err)
@@ -211,7 +277,7 @@ func runLLMPhase(ctx context.Context, abs string, files []scan.File, findings []
 	report.Provider = provider.Name()
 	llmCtx, cancel := context.WithTimeout(ctx, llmTimeout)
 	defer cancel()
-	excerpts, graphContext := buildExcerpts(abs, files, findings, g, opts.budget)
+	excerpts, graphContext := buildExcerpts(files, findings, g, sel, opts.noSecrets)
 	llmFindings, err := provider.Review(llmCtx, llm.ReviewRequest{
 		Target:         abs,
 		StaticFindings: findings,
@@ -229,7 +295,7 @@ func runLLMPhase(ctx context.Context, abs string, files []scan.File, findings []
 func staticOnly(report *review.Report, findings []review.Finding, err error) []review.Finding {
 	report.Provider = "static-only"
 	report.LLMNote = "LLM review skipped: " + err.Error()
-	fmt.Fprintln(os.Stderr, "warning: "+report.LLMNote)
+	fmt.Fprintln(os.Stderr, "warning: "+secrets.Mask(report.LLMNote))
 	return findings
 }
 
@@ -245,6 +311,14 @@ func writeReport(path, rendered string) error {
 		return fmt.Errorf("cannot write report to %s: %w", path, err)
 	}
 	return nil
+}
+
+func validProvider(name string) error {
+	switch strings.ToLower(name) {
+	case "ollama", "gemini":
+		return nil
+	}
+	return fmt.Errorf("unknown provider %q (use ollama or gemini)", name)
 }
 
 func buildProvider(name, model string) (llm.Provider, error) {
@@ -264,24 +338,9 @@ func buildProvider(name, model string) (llm.Provider, error) {
 	}
 }
 
-// buildExcerpts picks the files most worth showing to the model.
-// With a dependency graph, files with static findings seed a ranked
-// selection of their neighbours within the token budget, and a
-// compact graph summary accompanies the excerpts. Without a graph
-// (non-Go repo, --no-graph, build failure) it falls back to the v1
-// heuristic: files with findings first, then the largest files.
-func buildExcerpts(root string, files []scan.File, findings []review.Finding, g *graph.Graph, budget graph.Budget) ([]llm.Excerpt, string) {
-	if g != nil {
-		if excerpts, summary, ok := graphExcerpts(root, files, findings, g, budget); ok {
-			return excerpts, summary
-		}
-	}
-	return heuristicExcerpts(files, findings), ""
-}
-
-// graphExcerpts selects context from the graph. Seeds are the files
-// with static findings, weighted by severity.
-func graphExcerpts(root string, files []scan.File, findings []review.Finding, g *graph.Graph, budget graph.Budget) ([]llm.Excerpt, string, bool) {
+// seedWeights maps files with findings to selection weights,
+// weighted by severity.
+func seedWeights(findings []review.Finding) map[string]int {
 	seeds := map[string]int{}
 	for _, f := range findings {
 		switch f.Severity {
@@ -293,7 +352,32 @@ func graphExcerpts(root string, files []scan.File, findings []review.Finding, g 
 			seeds[f.File]++
 		}
 	}
-	sel := g.Select(seeds, budget)
+	return seeds
+}
+
+// buildExcerpts picks the files most worth showing to the model.
+// With a dependency graph it uses the ranked, budget-bounded
+// selection; without one (non-Go repo, --no-graph, build failure) it
+// falls back to the v1 heuristic: files with findings first, then
+// the largest files. Unless --no-secrets was given, detected secret
+// values are masked in every excerpt before it leaves the machine.
+func buildExcerpts(files []scan.File, findings []review.Finding, g *graph.Graph, sel graph.Selection, noSecrets bool) ([]llm.Excerpt, string) {
+	mask := func(text string) string {
+		if noSecrets {
+			return text
+		}
+		return secrets.Mask(text)
+	}
+	if g != nil {
+		if excerpts, summary, ok := graphExcerpts(files, g, sel, mask); ok {
+			return excerpts, summary
+		}
+	}
+	return heuristicExcerpts(files, findings, mask), ""
+}
+
+// graphExcerpts materialises the graph selection as excerpts.
+func graphExcerpts(files []scan.File, g *graph.Graph, sel graph.Selection, mask func(string) string) ([]llm.Excerpt, string, bool) {
 	if len(sel.Files) == 0 {
 		return nil, "", false
 	}
@@ -311,7 +395,7 @@ func graphExcerpts(root string, files []scan.File, findings []review.Finding, g 
 		if err != nil {
 			continue
 		}
-		text := string(content)
+		text := mask(string(content))
 		if len(text) > selected.Chars {
 			text = text[:selected.Chars] + "\n… (truncated)"
 		}
@@ -326,7 +410,7 @@ func graphExcerpts(root string, files []scan.File, findings []review.Finding, g 
 // heuristicExcerpts is the v1 selection: files with static findings
 // first (most findings first), then the largest remaining files,
 // all truncated to a bounded total.
-func heuristicExcerpts(files []scan.File, findings []review.Finding) []llm.Excerpt {
+func heuristicExcerpts(files []scan.File, findings []review.Finding, mask func(string) string) []llm.Excerpt {
 	counts := map[string]int{}
 	for _, f := range findings {
 		counts[f.File]++
@@ -351,7 +435,7 @@ func heuristicExcerpts(files []scan.File, findings []review.Finding) []llm.Excer
 		if err != nil {
 			continue
 		}
-		text := string(content)
+		text := mask(string(content))
 		if len(text) > maxExcerptChars {
 			text = text[:maxExcerptChars] + "\n… (truncated)"
 		}
@@ -359,73 +443,6 @@ func heuristicExcerpts(files []scan.File, findings []review.Finding) []llm.Excer
 		excerpts = append(excerpts, llm.Excerpt{Path: f.Rel, Content: text})
 	}
 	return excerpts
-}
-
-// runGraph implements `argus graph`: build the dependency graph and
-// print it as text (default), JSON or Graphviz DOT, including the
-// context selection a review would send to the LLM.
-func runGraph(args []string) {
-	fs := flag.NewFlagSet("graph", flag.ExitOnError)
-	format := fs.String("format", "text", "output format: text, json or dot")
-	contextTokens := fs.Int("context-tokens", graph.DefaultBudget().MaxTokens, "context budget in estimated tokens")
-	contextFiles := fs.Int("context-files", graph.DefaultBudget().MaxFiles, "max files in the selection preview")
-	seedsFlag := fs.String("seeds", "", "comma-separated files to rank the selection around")
-	outPath := fs.String("out", "", "also write the graph output to this file")
-	flagArgs, positionals := splitArgs(args, map[string]bool{
-		"format": true, "context-tokens": true, "context-files": true,
-		"seeds": true, "out": true,
-	})
-	if err := fs.Parse(flagArgs); err != nil {
-		os.Exit(2)
-	}
-	if len(positionals) != 1 {
-		fmt.Fprintln(os.Stderr, "graph requires exactly one repository path")
-		fs.Usage()
-		os.Exit(2)
-	}
-	abs, err := filepath.Abs(positionals[0])
-	if err != nil {
-		fatal(err)
-	}
-	g, err := graph.Build(abs)
-	if err != nil {
-		fatal(fmt.Errorf("cannot build graph for %s: %w", positionals[0], err))
-	}
-	seeds := map[string]int{}
-	for _, seed := range strings.Split(*seedsFlag, ",") {
-		if seed = strings.TrimSpace(seed); seed != "" {
-			seeds[filepath.ToSlash(seed)] = 1
-		}
-	}
-	sel := g.Select(seeds, graph.Budget{
-		MaxTokens:       *contextTokens,
-		MaxFiles:        *contextFiles,
-		MaxCharsPerFile: maxExcerptChars,
-	})
-	rendered, err := renderGraph(g, sel, *format)
-	if err != nil {
-		fatal(err)
-	}
-	fmt.Print(rendered)
-	if *outPath != "" {
-		if err := writeReport(*outPath, rendered); err != nil {
-			fatal(err)
-		}
-		fmt.Fprintf(os.Stderr, "graph written to %s\n", *outPath)
-	}
-}
-
-func renderGraph(g *graph.Graph, sel graph.Selection, format string) (string, error) {
-	switch strings.ToLower(format) {
-	case "text":
-		return graph.RenderText(g, sel), nil
-	case "json":
-		return graph.RenderJSON(g, sel)
-	case "dot":
-		return graph.RenderDOT(g), nil
-	default:
-		return "", fmt.Errorf("unknown format %q (use text, json or dot)", format)
-	}
 }
 
 func fatal(err error) {
@@ -455,4 +472,15 @@ func splitArgs(args []string, valueFlags map[string]bool) (flagArgs, positionals
 		}
 	}
 	return flagArgs, positionals
+}
+
+// resolveRoot returns the absolute, symlink-free repository root.
+// The collectors never follow links, so a linked root would
+// otherwise be reviewed as an empty, clean repository.
+func resolveRoot(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
 }
