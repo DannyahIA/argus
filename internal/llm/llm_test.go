@@ -209,3 +209,154 @@ func TestOllamaSendsContextWindow(t *testing.T) {
 		t.Fatalf("num_ctx = %d", sent.Options.NumCtx)
 	}
 }
+
+// --- Narration tests -----------------------------------------------
+
+func narrationFindings() []review.Finding {
+	// Deliberately not in severity order: the prompt must reorder.
+	return []review.Finding{
+		{Severity: review.SeverityInfo, File: "internal/store/store.go", Line: 10,
+			Category: "unused-export", Source: "static",
+			Message:    "exported function Unused has 0 incoming call/reference edges",
+			Suggestion: "Unexport or remove it."},
+		{Severity: review.SeverityCritical, File: "main.go", Line: 42,
+			Category: "bug", Source: "static",
+			Message:    "nil dereference on the error path",
+			Suggestion: "Check the error before using the value."},
+		{Severity: review.SeverityWarning, File: "hub/hub.go", Line: 0,
+			Category: "high-coupling", Source: "static",
+			Message:    "package example.com/hub imports 9 distinct local packages (median 0)",
+			Suggestion: "Split the package by responsibility."},
+	}
+}
+
+func TestBuildNarrationPromptCompleteAndForbidsInvention(t *testing.T) {
+	findings := narrationFindings()
+	p := BuildNarrationPrompt(findings, "3 local packages, 12 files, 40 symbols, 90 edges")
+	for _, want := range []string{
+		// Every finding, numbered, with severity/location/category/evidence.
+		"1. [critical] main.go:42 [bug]",
+		"Evidence: nil dereference on the error path",
+		"Suggestion: Check the error before using the value.",
+		"2. [warning] hub/hub.go (whole file; cite the path with no line number) [high-coupling]",
+		"imports 9 distinct local packages (median 0)",
+		"3. [info] internal/store/store.go:10 [unused-export]",
+		// The prohibition, in so many words.
+		"Do NOT invent a finding, a file, a line number",
+		"Do NOT cite any file:line location that is not listed below",
+		"Do NOT drop, merge away or downgrade a finding",
+		// Writing instructions: severity order, grouping, senior tone.
+		"critical first, then warning, then info",
+		"group findings by theme",
+		"Senior tone",
+		// Graph summary is context, not a findings source.
+		"3 local packages, 12 files",
+		"NOT a source of findings",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("narration prompt missing %q\n--- prompt ---\n%s", want, p)
+		}
+	}
+	// Severity order in the numbered list, whatever the input order.
+	if strings.Index(p, "1. [critical]") > strings.Index(p, "2. [warning]") ||
+		strings.Index(p, "2. [warning]") > strings.Index(p, "3. [info]") {
+		t.Errorf("findings not numbered critical > warning > info:\n%s", p)
+	}
+	// The caller's slice must not be reordered.
+	if findings[0].Category != "unused-export" {
+		t.Errorf("BuildNarrationPrompt mutated its input: %+v", findings)
+	}
+}
+
+func TestBuildNarrationPromptEmptyFindings(t *testing.T) {
+	p := BuildNarrationPrompt(nil, "")
+	for _, want := range []string{"Findings: none", "Do not invent issues"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("empty narration prompt missing %q\n--- prompt ---\n%s", want, p)
+		}
+	}
+}
+
+func TestNarratorWithStubCompletion(t *testing.T) {
+	var gotPrompt string
+	narrator := NewNarrator(func(ctx context.Context, prompt string) (string, error) {
+		gotPrompt = prompt
+		return "Fix the nil dereference at main.go:42 first [#1]. " +
+			"The hub package (hub/hub.go) imports 9 local packages [#2], " +
+			"and Unused at internal/store/store.go:10 is dead code [#3].", nil
+	})
+	text, err := narrator.Narrate(context.Background(), narrationFindings(), "3 local packages")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(text, "main.go:42") {
+		t.Errorf("narration text not returned as-is: %q", text)
+	}
+	// The stub received the constrained prompt, findings included.
+	for _, want := range []string{"Do NOT invent", "1. [critical] main.go:42", "3 local packages"} {
+		if !strings.Contains(gotPrompt, want) {
+			t.Errorf("prompt sent to completion missing %q", want)
+		}
+	}
+}
+
+func TestNarratorRefusesInventedCitations(t *testing.T) {
+	narrator := NewNarrator(func(ctx context.Context, prompt string) (string, error) {
+		return "Also, secret.go:99 leaks credentials.", nil
+	})
+	text, err := narrator.Narrate(context.Background(), narrationFindings(), "")
+	if err == nil {
+		t.Fatal("expected an error for a narration citing an invented location")
+	}
+	if text != "" {
+		t.Errorf("refused narration must not be returned, got %q", text)
+	}
+	if !strings.Contains(err.Error(), "secret.go:99") {
+		t.Errorf("error should name the invented citation: %v", err)
+	}
+}
+
+func TestNarratorCompletionErrorAndNil(t *testing.T) {
+	boom := fmt.Errorf("model unreachable")
+	narrator := NewNarrator(func(ctx context.Context, prompt string) (string, error) {
+		return "", boom
+	})
+	if _, err := narrator.Narrate(context.Background(), narrationFindings(), ""); err != boom {
+		t.Fatalf("completion error not propagated: %v", err)
+	}
+	if _, err := NewNarrator(nil).Narrate(context.Background(), nil, ""); err == nil {
+		t.Fatal("nil completion must error, not narrate nothing")
+	}
+}
+
+func TestValidateNarrationCatchesInventedAndAcceptsValid(t *testing.T) {
+	findings := narrationFindings()
+
+	valid := "Start at main.go:42 [#1]; then `internal/store/store.go:10`. " +
+		"Reviewed at 12:30, warning: 3 findings in total."
+	if invented := ValidateNarration(valid, findings); len(invented) != 0 {
+		t.Errorf("valid narration flagged: %v", invented)
+	}
+	// Extra leading directories and ./ still name the same location.
+	if invented := ValidateNarration("see ./main.go:42 and repo/internal/store/store.go:10", findings); len(invented) != 0 {
+		t.Errorf("same-location citations flagged: %v", invented)
+	}
+
+	inventedText := "The real bug is at main.go:42, but also check other.go:7, " +
+		"main.go:43 (wrong line), hub/hub.go:1 (line invented for a whole-file finding) " +
+		"and other.go:7 again."
+	invented := ValidateNarration(inventedText, findings)
+	want := []string{"other.go:7", "main.go:43", "hub/hub.go:1"}
+	if fmt.Sprint(invented) != fmt.Sprint(want) {
+		t.Errorf("invented citations = %v, want %v (deduplicated, in order)", invented, want)
+	}
+
+	// A range is not an exact finding location.
+	if invented := ValidateNarration("see main.go:42-50", findings); len(invented) != 1 {
+		t.Errorf("range citation should be flagged, got %v", invented)
+	}
+	// No findings: every citation is invented.
+	if invented := ValidateNarration("see main.go:42", nil); len(invented) != 1 {
+		t.Errorf("citation with no findings should be flagged, got %v", invented)
+	}
+}

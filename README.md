@@ -4,15 +4,17 @@
 [![Go](https://img.shields.io/badge/Go-1.23-00ADD8?logo=go)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Argus is an autonomous code review agent.** Point it at a repository and it
-reviews the code the way a senior engineer would: deterministic static checks
-first (`go vet`, long functions, missing tests, leftover TODOs),
-a deterministic scan for hardcoded secrets (masked before anything reaches
-a model), then an LLM pass over the most relevant files — chosen by a
-dependency graph of the codebase, so even a small local model sees how the
-flagged code connects instead of isolated excerpts — and a Markdown report
-with findings by severity, each one with file, line, and a concrete
-suggestion.
+**Argus is the reviewer; the LLM is only its narrator.** Point it at a
+repository and Argus does the senior-level review itself, deterministically:
+static checks (`go vet`, long functions, missing tests, leftover TODOs), a
+scan for hardcoded secrets (masked before anything reaches a model), and
+graph rules over its own dependency graph — import cycles, coupling, hub
+files, unused exports — each finding carrying file, line, severity and
+numeric evidence. Only then does an LLM step in, and its job is narrow:
+turn those structured findings into the text a senior reviewer would write.
+It cannot invent a finding, a file or a line; narration that cites a
+location outside the findings list is rejected. No LLM? The deterministic
+report is complete on its own.
 
 Argus **never writes to the reviewed repository** itself. `--run-tests` is the
 exception to watch: it executes repository code. By default,
@@ -100,12 +102,12 @@ flowchart LR
 | Secret scan | Hardcoded API keys/tokens (known prefixes), private keys, connection strings with credentials, JWTs, high-entropy values on suspiciously named variables; also covers `.env`/YAML/JSON/TOML config. Critical findings, values never printed and masked before the LLM pass | `internal/secrets` |
 | Go toolchain | `go build -o /dev/null` and `go vet ./...`; `go test -json ./...` only with `--run-tests`, because it executes repository code. Credential-looking env vars are removed (not a sandbox) | `internal/scan` |
 | Dependency graph | Parses Go sources with `go/ast`; nodes are packages, files and symbols, edges are imports, calls and references. Ranks files for the LLM context within a token budget, reports what the budget cut, computes hub centrality, detects import cycles, answers impact queries | `internal/graph` |
-| LLM pass | Sends the graph-selected files (truncated, bounded) plus a compact graph summary to the provider; asks for a JSON array of additional findings | `internal/llm` |
+| LLM narration | Sends the structured findings plus a graph summary — never source code — and validates the returned prose against the findings list | `internal/llm` |
 | Report | Findings sorted by severity, rendered as Markdown, printed to stdout and optionally to `--out` | `internal/review` |
 
-The LLM is an advisor, not an oracle: its findings are merged with the
-deterministic ones and marked `source: llm`. If the provider is unreachable
-or returns unparseable output, the review still completes with the static
+The LLM is a narrator, not an oracle: it cannot add findings, and
+narration citing locations outside the findings list is rejected. If the
+provider is unreachable, the review still completes with the deterministic
 findings and says so in the report.
 
 ## Dependency graph and context selection (v2)
@@ -150,8 +152,8 @@ argus graph ./my-project --format json            # nodes, edges, selection
 argus graph ./my-project --format dot --out g.dot # Graphviz DOT picture
 ```
 
-Go is the only language the graph understands today; other languages
-(tree-sitter) are a later phase, deliberately not in this release.
+Go was the only language the graph understood in v2/v3. TypeScript joined
+in v4 — see below.
 
 ## Secret scan, context transparency, graph elevation (v3)
 
@@ -192,6 +194,51 @@ argus impact ./my-project Store.Get            # who depends on it, transitively
 argus impact ./my-project Store.Get --depth 2 --format json
 ```
 
+## Own parse engine, TypeScript, LLM as narrator (v4)
+
+**Argus built its own tree-sitter.** Multi-language support usually means
+importing tree-sitter and giving up the stdlib-only identity. Argus instead
+ships its own parse engine (`internal/parse`), stdlib-only: a table-driven
+lexer, a recursive-descent/Pratt parser, a concrete syntax tree with node
+kinds and line/column positions, error recovery that produces `error` nodes
+and resynchronizes instead of dying, and simple queries by node kind. No
+incremental reparsing, no GLR, no grammar DSL — the parts a reviewer needs,
+none of the editor machinery it does not.
+
+**TypeScript is the first grammar** (`.ts`/`.tsx`): imports (default, named,
+alias, namespace, type-only, side-effect, re-exports), exports, functions,
+classes and methods, interfaces, type aliases, enums, arrow functions and
+calls — tolerant of generics, decorators, template literals, JSX, optional
+chaining and broken code, which it skips without crashing. TS files fold
+into the same dependency graph as Go: relative imports resolve to files
+(including `index.ts` and ESM `./store.js` specifiers), calls resolve
+through imports and within the file, and `argus graph`, `argus impact` and
+`argus review --no-llm` work on TypeScript and mixed Go+TS trees. Resolution
+is heuristic, exactly like the Go side: no type checker, and the report
+says so. A runnable fixture lives in `examples/typescript`.
+
+**The findings are the review.** Graph rules now emit deterministic
+findings with evidence: import cycles (warning, with the concrete cycle),
+high coupling (fan-out at least 8 and at least 3x the local median),
+hub files (degree at least 20 and at least 4x the median, info), and
+unused exports (info, heuristic, only where confidence is high: `main` and
+`internal/` packages, never methods, suppressed entirely when a file failed
+to parse). Thresholds are named constants with the reasoning next to them;
+a uniformly dense codebase produces no outliers and therefore no noise.
+
+**The LLM narrates, it does not review.** The model receives the numbered
+findings and a graph summary — never source excerpts — under hard rules:
+narrate only the list, invent nothing, keep severities, base recommendations
+on each finding's suggestion. The returned text is validated: any
+`path:line` citation outside the findings rejects the narration and the
+report falls back to the deterministic findings alone. Secrets therefore
+never reach a model in v4, masked or otherwise, because code no longer
+does.
+
+Declared limits of v4: no Python/Rust/other grammars yet, no incremental
+parsing, no automatic PR review, JSX components do not become call nodes,
+and TypeScript type annotations are consumed, not checked.
+
 ## Providers
 
 | Provider | Command | Setup |
@@ -201,8 +248,9 @@ argus impact ./my-project Store.Get --depth 2 --format json
 
 Argus sizes Ollama’s `num_ctx` from the prompt (8k minimum); set `OLLAMA_NUM_CTX` to override it.
 
-To add a provider, implement the `llm.Provider` interface (one method:
-`Review`) — nothing else in the codebase changes.
+To add a provider, implement the `llm.Provider` interface plus a
+`Complete(ctx, prompt)` round trip for narration — nothing else in the
+codebase changes.
 
 ## Flags
 
@@ -258,8 +306,8 @@ precisely so the tool has something real to find.
 
 ## What's next (deliberately out of scope for now)
 
-- More languages in the dependency graph (tree-sitter: TypeScript,
-  Python, PHP, Rust), one language at a time
+- More grammars for the parse engine (Python, PHP, Rust), one language
+  at a time, on the same engine TypeScript uses
 - Reviewing a pull request / git diff instead of a whole repository
 - `--diff` mode: only files changed since a base ref
 - A `--format json` output option for reviews

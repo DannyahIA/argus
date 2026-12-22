@@ -26,6 +26,12 @@ func RenderMarkdown(r *Report) string {
 		fmt.Fprintf(&b, "\n> %s\n", r.LLMNote)
 	}
 
+	if r.Narrative != "" {
+		b.WriteString("\n## Review\n\n")
+		b.WriteString(strings.TrimSpace(r.Narrative))
+		b.WriteString("\n")
+	}
+
 	if len(r.Findings) == 0 {
 		b.WriteString("\nNo findings — nice work.\n")
 		writeContext(&b, r)

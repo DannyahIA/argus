@@ -86,18 +86,28 @@ type geminiResponse struct {
 
 // Review implements Provider.
 func (g *Gemini) Review(ctx context.Context, req ReviewRequest) ([]review.Finding, error) {
-	body, err := json.Marshal(geminiRequest{
-		Contents: []geminiContent{{Parts: []geminiPart{{Text: BuildPrompt(req)}}}},
-	})
+	text, err := g.Complete(ctx, BuildPrompt(req))
 	if err != nil {
 		return nil, err
+	}
+	return ParseFindings(text)
+}
+
+// Complete runs one prompt -> text round trip, the transport the
+// v4 Narrator is built over.
+func (g *Gemini) Complete(ctx context.Context, prompt string) (string, error) {
+	body, err := json.Marshal(geminiRequest{
+		Contents: []geminiContent{{Parts: []geminiPart{{Text: prompt}}}},
+	})
+	if err != nil {
+		return "", err
 	}
 
 	endpoint := fmt.Sprintf("%s/models/%s:generateContent",
 		geminiBaseURL(), url.PathEscape(g.Model))
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	// Never in the URL: transport errors echo the full URL into reports.
@@ -105,23 +115,23 @@ func (g *Gemini) Review(ctx context.Context, req ReviewRequest) ([]review.Findin
 
 	resp, err := g.Client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("could not reach the Gemini API: %w", err)
+		return "", fmt.Errorf("could not reach the Gemini API: %w", err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	var parsed geminiResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("could not parse Gemini response: %w", err)
+		return "", fmt.Errorf("could not parse Gemini response: %w", err)
 	}
 	if parsed.Error != nil {
-		return nil, fmt.Errorf("Gemini API error: %s", parsed.Error.Message)
+		return "", fmt.Errorf("Gemini API error: %s", parsed.Error.Message)
 	}
 	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
-		return nil, fmt.Errorf("Gemini returned no content")
+		return "", fmt.Errorf("Gemini returned no content")
 	}
-	return ParseFindings(parsed.Candidates[0].Content.Parts[0].Text)
+	return parsed.Candidates[0].Content.Parts[0].Text, nil
 }

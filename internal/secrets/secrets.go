@@ -163,6 +163,16 @@ func isAssignedSecret(name, value string) bool {
 	return !locationSuffixes[segments[len(segments)-1]] || !plainLocation.MatchString(value)
 }
 
+// nonCredentialSuffixSegments mark a name as holding metadata about
+// a credential rather than the credential itself: tokenName is the
+// name of a token, whenTokenLookup is a lookup callback, and
+// Auth_Login_FullMethodName is a gRPC method path. Same logic as
+// hashSuffixSegments: the value is not usable as a secret.
+var nonCredentialSuffixSegments = map[string]bool{
+	"name": true, "lookup": true, "header": true,
+	"field": true, "label": true, "title": true,
+}
+
 // isSuspiciousName reports whether a variable/key name is
 // credential-shaped, segment by segment.
 func isSuspiciousName(name string) bool {
@@ -170,7 +180,13 @@ func isSuspiciousName(name string) bool {
 	if len(segments) == 0 {
 		return false
 	}
-	if hashSuffixSegments[segments[len(segments)-1]] {
+	if hashSuffixSegments[segments[len(segments)-1]] ||
+		nonCredentialSuffixSegments[segments[len(segments)-1]] {
+		return false
+	}
+	// HeaderAccessControlAllowCredentials holds the name of an HTTP
+	// header, not a credential: a leading "header" segment wins.
+	if segments[0] == "header" {
 		return false
 	}
 	for i, seg := range segments {
@@ -452,23 +468,96 @@ func Mask(content string) string {
 	return b.String()
 }
 
-// ScanContent turns the matches in one file into critical findings.
-// The message names the kind and a masked preview, never the value.
+// ScanContent turns the matches in one file into findings. The
+// message names the kind and a masked preview, never the value.
+//
+// Severity depends on where the match lives. A secret in production
+// source is critical. The same shape in a test fixture is a warning:
+// fixtures are usually fake by design, but a real credential pasted
+// into one is still compromised, so it stays visible without
+// failing a CI gate. In generated code it is info: nobody hand-wrote
+// it, and the fix belongs in the generator or its inputs. Masking is
+// unaffected — Find and Mask redact every match regardless of file,
+// so nothing here can leak to an LLM provider.
 func ScanContent(rel string, content []byte) []review.Finding {
+	severity, context := review.SeverityCritical, "source"
+	switch {
+	case isGeneratedFile(rel, content):
+		severity, context = review.SeverityInfo, "generated code"
+	case isTestFixture(rel):
+		severity, context = review.SeverityWarning, "a test fixture"
+	}
 	var out []review.Finding
 	for _, m := range find(content, unquotedAllowed(rel)) {
 		out = append(out, review.Finding{
-			Severity: review.SeverityCritical,
+			Severity: severity,
 			File:     rel,
 			Line:     m.Line,
 			Category: "secret",
-			Message: fmt.Sprintf("Hardcoded %s in source (%s) — treat it as compromised",
-				m.Kind, m.Preview()),
+			Message: fmt.Sprintf("Hardcoded %s in %s (%s) — treat it as compromised",
+				m.Kind, context, m.Preview()),
 			Suggestion: "Rotate the credential, move it to an environment variable or secret manager, and purge it from git history.",
 			Source:     "static",
 		})
 	}
 	return out
+}
+
+// generatedMarker is the standard Go generated-code header
+// (https://go.dev/s/generatedcode), also used by other generators.
+var generatedMarker = regexp.MustCompile(`(?m)^// Code generated .* DO NOT EDIT\.$`)
+
+// isGeneratedFile reports whether a file is machine-generated, by
+// the standard header or by well-known generated-file naming.
+func isGeneratedFile(rel string, content []byte) bool {
+	name := strings.ToLower(filepath.Base(rel))
+	for _, suffix := range []string{
+		".pb.go", "_generated.go", ".gen.go", "_mock.go", ".mock.go",
+		"_string.go", ".generated.ts", ".generated.js",
+	} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(name, "mock_") {
+		return true
+	}
+	// The header only counts near the top of the file, before the
+	// package clause — a mention deep in a hand-written file is
+	// documentation, not a generator stamp.
+	head := content[:min(len(content), 1024)]
+	loc := generatedMarker.FindIndex(head)
+	if loc == nil {
+		return false
+	}
+	pkg := bytes.Index(head, []byte("\npackage "))
+	if bytes.HasPrefix(head, []byte("package ")) {
+		pkg = 0
+	}
+	if pkg >= 0 && pkg < loc[0] {
+		return false
+	}
+	return true
+}
+
+// isTestFixture reports whether a path is test code or test data,
+// where credential-shaped values are usually fake by design.
+func isTestFixture(rel string) bool {
+	slash := filepath.ToSlash(strings.ToLower(rel))
+	name := filepath.Base(slash)
+	if strings.HasSuffix(name, "_test.go") || strings.HasSuffix(name, ".insecure") ||
+		strings.Contains(name, ".test.") || strings.Contains(name, ".spec.") {
+		return true
+	}
+	for _, dir := range []string{
+		"testdata/", "fixtures/", "fixture/", "_fixture/",
+		"tests/", "test/", "__tests__/", "e2e/",
+	} {
+		if strings.HasPrefix(slash, dir) || strings.Contains(slash, "/"+dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func unquotedAllowed(rel string) bool {

@@ -242,15 +242,9 @@ func graphPhase(abs string, findings []review.Finding, opts reviewOptions, repor
 		return nil, graph.Selection{}, findings
 	}
 	report.Graph = built.Summary()
-	for _, cycle := range built.ImportCycles() {
-		findings = append(findings, review.Finding{
-			Severity:   review.SeverityWarning,
-			Category:   "import-cycle",
-			Message:    "Import cycle: " + strings.Join(cycle, " -> ") + " -> " + cycle[0],
-			Suggestion: "Break the cycle by extracting the shared types into a third package both sides can import.",
-			Source:     "static",
-		})
-	}
+	// Deterministic graph rules are the review: cycles, coupling,
+	// hubs, unused exports — each with evidence, no LLM involved.
+	findings = append(findings, built.Findings()...)
 	sel := built.Select(seedWeights(findings), opts.budget)
 	for _, f := range sel.Files {
 		if int64(f.Chars) < built.FileSize(f.Path) {
@@ -277,17 +271,26 @@ func runLLMPhase(ctx context.Context, abs string, files []scan.File, findings []
 	report.Provider = provider.Name()
 	llmCtx, cancel := context.WithTimeout(ctx, llmTimeout)
 	defer cancel()
-	excerpts, graphContext := buildExcerpts(files, findings, g, sel, opts.noSecrets)
-	llmFindings, err := provider.Review(llmCtx, llm.ReviewRequest{
-		Target:         abs,
-		StaticFindings: findings,
-		Excerpts:       excerpts,
-		Context:        graphContext,
+	// v4: Argus is the reviewer, the LLM only narrates. The model
+	// receives the structured findings and the graph summary —
+	// never source excerpts — and its text is validated against
+	// the findings before it reaches the report.
+	complete, ok := provider.(interface {
+		Complete(context.Context, string) (string, error)
 	})
+	if !ok {
+		return staticOnly(report, findings, fmt.Errorf("provider %s cannot narrate", provider.Name()))
+	}
+	summary := report.Graph
+	if g != nil {
+		summary = g.ContextSummary(sel)
+	}
+	narrative, err := llm.NewNarrator(complete.Complete).Narrate(llmCtx, findings, summary)
 	if err != nil {
 		return staticOnly(report, findings, err)
 	}
-	return append(findings, llmFindings...)
+	report.Narrative = narrative
+	return findings
 }
 
 // staticOnly marks the report as static-only with the reason, warns

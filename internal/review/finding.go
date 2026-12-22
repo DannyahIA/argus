@@ -80,6 +80,7 @@ type Report struct {
 	Cut          []CutFile // relevant files cut by the context budget, ranked
 	Truncated    []string  // selected files only partially inside the budget
 	Findings     []Finding
+	Narrative    string // LLM narration of Findings; never a source of findings
 }
 
 // Counts returns the number of findings per severity.

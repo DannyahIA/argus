@@ -58,7 +58,8 @@ type Node struct {
 	Exported bool   `json:"exported,omitempty"`
 	External bool   `json:"external,omitempty"` // package outside the reviewed tree
 	Test     bool   `json:"test,omitempty"`
-	Size     int64  `json:"size,omitempty"` // file size in bytes
+	Size     int64  `json:"size,omitempty"`     // file size in bytes
+	Language string `json:"language,omitempty"` // "go" or "typescript"
 }
 
 // Edge is a directed, deduplicated relationship between two nodes.
@@ -118,6 +119,8 @@ type builder struct {
 	structs     map[string]map[string]typeRef
 	decls       []declInfo
 	parseErrors int
+	tsFiles     []*tsFile
+	tsByRel     map[string]*tsFile
 }
 
 // typeRef identifies a named type: a package import path plus a name.
@@ -148,18 +151,20 @@ func Build(root string) (*Graph, error) {
 		methods:     map[string]map[string]string{},
 		methodNames: map[string][]string{},
 		structs:     map[string]map[string]typeRef{},
+		tsByRel:     map[string]*tsFile{},
 	}
 	if err := b.collect(); err != nil {
 		return nil, err
 	}
 	b.indexDecls()
 	b.indexReferences()
+	b.indexTS()
 	return b.finish(), nil
 }
 
 // collect walks the tree, records go.mod files and parses Go sources.
 func (b *builder) collect() error {
-	var goFiles []string
+	var goFiles, tsFiles []string
 	err := filepath.WalkDir(b.root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -188,6 +193,8 @@ func (b *builder) collect() error {
 			}
 		case strings.HasSuffix(d.Name(), ".go"):
 			goFiles = append(goFiles, rel)
+		case isTSFile(d.Name()):
+			tsFiles = append(tsFiles, rel)
 		}
 		return nil
 	})
@@ -198,6 +205,7 @@ func (b *builder) collect() error {
 	for _, rel := range goFiles {
 		b.parseFile(rel)
 	}
+	b.collectTS(tsFiles)
 	return nil
 }
 
@@ -270,12 +278,12 @@ func (b *builder) parseFile(rel string) {
 // addFileNodes creates the package and file nodes plus the contains edge.
 func (b *builder) addFileNodes(f *fileInfo) {
 	pkgID := packageID(f.pkgPath, f.pkgName)
-	b.addNode(&Node{ID: pkgID, Kind: KindPackage, Name: f.pkgName, Package: f.pkgPath})
+	b.addNode(&Node{ID: pkgID, Kind: KindPackage, Name: f.pkgName, Package: f.pkgPath, Language: "go"})
 	fileID := "file:" + f.rel
 	b.addNode(&Node{
 		ID: fileID, Kind: KindFile, Name: path.Base(f.rel),
 		Package: f.pkgPath, File: f.rel, Size: f.size,
-		Test: strings.HasSuffix(f.rel, "_test.go"),
+		Test: strings.HasSuffix(f.rel, "_test.go"), Language: "go",
 	})
 	b.addEdge(pkgID, fileID, EdgeContains)
 }

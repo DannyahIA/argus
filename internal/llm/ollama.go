@@ -82,7 +82,16 @@ func contextWindow(prompt string) int {
 
 // Review implements Provider.
 func (o *Ollama) Review(ctx context.Context, req ReviewRequest) ([]review.Finding, error) {
-	prompt := BuildPrompt(req)
+	text, err := o.Complete(ctx, BuildPrompt(req))
+	if err != nil {
+		return nil, err
+	}
+	return ParseFindings(text)
+}
+
+// Complete runs one prompt -> text round trip. It is the transport
+// the v4 Narrator is built over: Argus finds, the model narrates.
+func (o *Ollama) Complete(ctx context.Context, prompt string) (string, error) {
 	body, err := json.Marshal(ollamaRequest{
 		Model:   o.Model,
 		Prompt:  prompt,
@@ -90,40 +99,40 @@ func (o *Ollama) Review(ctx context.Context, req ReviewRequest) ([]review.Findin
 		Options: ollamaOptions{NumCtx: contextWindow(prompt)},
 	})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, o.Host+"/api/generate", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := o.Client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("Ollama is not reachable at %s — start it with `ollama serve` and pull a model with `ollama pull %s` (underlying error: %w)", o.Host, o.Model, err)
+		return "", fmt.Errorf("Ollama is not reachable at %s — start it with `ollama serve` and pull a model with `ollama pull %s` (underlying error: %w)", o.Host, o.Model, err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if resp.StatusCode != http.StatusOK {
 		if strings.Contains(string(raw), "model") && strings.Contains(string(raw), "not found") {
-			return nil, fmt.Errorf("Ollama does not have model %q — pull it with `ollama pull %s`", o.Model, o.Model)
+			return "", fmt.Errorf("Ollama does not have model %q — pull it with `ollama pull %s`", o.Model, o.Model)
 		}
-		return nil, fmt.Errorf("Ollama returned HTTP %d: %s", resp.StatusCode, truncate(string(raw), 300))
+		return "", fmt.Errorf("Ollama returned HTTP %d: %s", resp.StatusCode, truncate(string(raw), 300))
 	}
 
 	var parsed ollamaResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("could not parse Ollama response: %w", err)
+		return "", fmt.Errorf("could not parse Ollama response: %w", err)
 	}
 	if parsed.Error != "" {
-		return nil, fmt.Errorf("Ollama error: %s", parsed.Error)
+		return "", fmt.Errorf("Ollama error: %s", parsed.Error)
 	}
-	return ParseFindings(parsed.Response)
+	return parsed.Response, nil
 }
 
 func truncate(s string, max int) string {
